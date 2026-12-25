@@ -10,10 +10,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
-pytest.importorskip("streaming")   # the MDS extra (`uv sync --extra mds`)
 from helpers import market1t_store
-from test_daystore import DATES, mosaic, store  # noqa: F401  (fixtures)
+from test_daystore import DATES, month_records, store  # noqa: F401  (fixtures)
 
 from stable_finance.dataset import (
     MarketSchedule,
@@ -28,13 +26,12 @@ from stable_finance.dataset import (
     timeline_bounds_est,
 )
 from stable_finance.dataset.datasets.market1t.daystore import (
-    FEATURES,
+    PACK_DIR,
     ChronologyError,
     DayRecord,
     discover_days,
 )
 from stable_finance.dataset.datasets.market1t.spec import parse_hub, resolve_root
-
 
 
 @pytest.fixture
@@ -102,7 +99,7 @@ def test_session_bounds_use_the_correct_dst_offset(date, open_utc, close_utc):
     """Pin absolute UTC times, not only the always-6.5-hour session length."""
     start, end = timeline_bounds_est(date)
     as_utc = lambda value: dt.datetime.fromtimestamp(
-        value, dt.timezone.utc
+        value, dt.UTC
     ).strftime("%H:%M:%S")
     assert as_utc(start) == open_utc
     assert as_utc(end) == close_utc
@@ -189,10 +186,21 @@ def test_an_inconsistent_day_is_refused(day, tmp_path, change, message):
 
 
 def test_data_before_a_names_first_row_is_refused(day, tmp_path):
+    from stable_datasets.storage import SeriesPackWriter
+
     def leak(copy, meta):
-        features = np.load(copy / "features.npy")
+        rec = DayRecord(copy)
+        features = rec.features.copy()
         features[0, :, 0] = 1.0                        # T00 starts late; row 0 predates it
-        np.save(copy / "features.npy", features)
+        writer = SeriesPackWriter(
+            copy / PACK_DIR,
+            dtype=np.float32,
+            trailing=(features.shape[1],),
+            compression=None,
+            overwrite=True,
+        )
+        writer.add_shard([np.ascontiguousarray(features[i].T) for i in range(features.shape[0])], name="leak.bin")
+        writer.finalize()
 
     with pytest.raises(ChronologyError, match="before its first row"):
         _tamper(day, tmp_path, leak).check_chronology()
@@ -251,17 +259,13 @@ def test_only_the_months_in_range_are_downloaded(hub):
 def test_a_hub_day_store_reads_like_the_local_one(hub, store):  # noqa: F811
     remote, _ = hub
     shutil.copytree(store, remote / "1Hz_daystore")
-    for raw in (remote / "1Hz_daystore").rglob(FEATURES):
-        raw.unlink()                                  # the Hub ships the .zst only
     days = discover_days(f"{REPO}/1Hz_daystore", "2023-01-01", "2023-01-31")
     assert [d.name for d in days] == list(DATES)
     for day in days:
         np.testing.assert_array_equal(
             DayRecord(day).features, DayRecord(store / "2023" / "01" / day.name).features)
-    # Idempotent: a second discovery neither re-decompresses nor fails.
-    before = {d: (d / FEATURES).stat().st_mtime_ns for d in days}
+    # Idempotent: a second discovery reads directly from the chunk-compressed SeriesPack.
     discover_days(f"{REPO}/1Hz_daystore", "2023-01-01", "2023-01-31")
-    assert {d: (d / FEATURES).stat().st_mtime_ns for d in days} == before
     assert json.loads((days[0].parent / "index.json").read_text())["days"]
 
 

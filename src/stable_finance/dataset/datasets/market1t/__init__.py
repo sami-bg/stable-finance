@@ -1,19 +1,33 @@
 """Market-1T: the Polygon-derived one-second US-equity dataset.
 
-One processing pipeline, one module per step:
-
-``spec``      its nine-column schema, NYSE calendar and clock, store locations
-``ingest``    raw Polygon parquet to the sparse MDS mosaic; the industry map
-``mosaic``    the MDS mosaic: reader, densify (sparse to dense), reshard
+``spec``      nine-column schema, NYSE calendar and clock, store locations
+``ingest``    raw Polygon parquet to sharded ``Market1TStore`` ``SeriesPack``; FF49 industry map
+``store``     multi-day / month-sharded ``SeriesPack`` store with ``RecordIndex`` + sidecars
+``daystore``  per-day ``SeriesPack`` store, compact sidecars, labels, and evaluation inputs
+``sampler``   2D ``CrossSectionalCellSampler`` on ``EpochSampler(shuffle="windowed")`` + ``CounterRng``
+``reducer``   fast batched PyTorch GPU/CPU ``FinancialViewReducer``
 ``views``     sessions to model inputs: grid rebuild, views, panels, cells
-``daystore``  the day-major store, its labels, and evaluation inputs read from it
 ``tables``    monthly cross-section tables of the targets
-
-Labels are defined by the generic :class:`~stable_finance.dataset.objective.Objective`
-and computed by :mod:`stable_finance.dataset.outcomes`; everything else here
-is Market-1T's own.
 """
 
+from stable_finance.dataset.datasets.market1t.daystore import (
+    DayRecord,
+    DaySidecars,
+    IndustryLookup,
+    compute_day_sidecars,
+    industry_codes,
+)
+from stable_finance.dataset.datasets.market1t.reducer import (
+    FinancialViewReducer,
+    ReducedCell,
+    read_and_reduce_cell,
+)
+from stable_finance.dataset.datasets.market1t.sampler import (
+    CounterRng,
+    CrossSectionalCellSampler,
+    SampledCell,
+    chronological_splits,
+)
 from stable_finance.dataset.datasets.market1t.spec import (
     EASTERN_TIME,
     MARKET_SCHEMA,
@@ -23,13 +37,27 @@ from stable_finance.dataset.datasets.market1t.spec import (
     standard_open_est,
     timeline_bounds_est,
 )
+from stable_finance.dataset.datasets.market1t.store import Market1TStore
 
 __all__ = [
     "EASTERN_TIME",
     "MARKET_SCHEMA",
+    "CounterRng",
+    "CrossSectionalCellSampler",
+    "DayRecord",
+    "DaySidecars",
+    "FinancialViewReducer",
+    "IndustryLookup",
     "Market1TCalendar",
+    "Market1TStore",
     "MarketSchedule",
+    "ReducedCell",
+    "SampledCell",
+    "chronological_splits",
+    "compute_day_sidecars",
+    "industry_codes",
     "market1t_timeline",
+    "read_and_reduce_cell",
     "standard_open_est",
     "timeline_bounds_est",
 ]

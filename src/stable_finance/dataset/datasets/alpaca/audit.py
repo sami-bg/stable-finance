@@ -39,7 +39,11 @@ from stable_finance.dataset.datasets.alpaca.download import (
     _write_atomic,
     day_arrays,
 )
-from stable_finance.dataset.datasets.alpaca.spec import BAR_COLUMNS, session_epochs
+from stable_finance.dataset.datasets.alpaca.spec import (
+    BAR_COLUMNS,
+    session_epochs,
+    write_month_parquet,
+)
 
 AUDIT_FILE = "audit.json"
 
@@ -136,6 +140,7 @@ def repair(client: AlpacaClient, root: str | Path, bad: dict[str, list[tuple[str
         _write_atomic(mdir / entry["file"], out)
         entry["rows"], entry["names"] = len(stamp), len(universe)
         meta_path.write_text(json.dumps(meta, indent=1))
+        write_month_parquet(mdir, meta)
         log(f"{date}: re-fetched {', '.join(names)}")
     return len(by_day)
 

@@ -50,6 +50,7 @@ from stable_finance.dataset.datasets.alpaca.spec import (
     parse_constituents,
     session_epochs,
     symbols,
+    write_month_parquet,
 )
 
 DATA_URL = "https://data.alpaca.markets"
@@ -313,6 +314,7 @@ def download_month(client: AlpacaClient, root: str | Path, month: str, *,
     meta = {"month": str(m), **settings, "complete": complete,
             "source": "alpaca", "symbols": tickers, "members": members,
             "asof": asof, "days": days}
+    write_month_parquet(mdir, meta)
     meta_path.write_text(json.dumps(meta, indent=1))
     log(f"{m}: {len(days)} days, {sum(d['rows'] for d in days):,} bars"
         + ("" if complete else " (incomplete: month not over)"))

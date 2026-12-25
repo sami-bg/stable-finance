@@ -9,20 +9,21 @@ description = "Composable evaluation for financial forecasts and portfolios"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "lz4>=4.3",
     "numpy>=2.0",
+    "pyarrow>=17.0",
     "scikit-learn>=1.9.0",
+    "stable-datasets @ git+https://github.com/sami-bg/stable-datasets-sami.git@split/07-seriespack-sharded-compressed",
+    "torch>=2.4",
+    "zstandard>=0.23.0",
 ]
 
 [project.optional-dependencies]
-mds = [
-    "joblib>=1.5.0",
-    "mosaicml-streaming>=0.10.0",
-    "pandas>=2.3.0",
-    "tqdm>=4.67.0",
-    "zstandard>=0.25.0",
-]
 hf = [
     "huggingface-hub>=0.30",
+]
+remote = [
+    "obstore>=0.8",
 ]
 # The stock-day cost table (dataset/datasets/wrds_costs): reading it needs
 # pandas and pyarrow; rebuilding it from WRDS also needs psycopg2.
@@ -45,24 +46,26 @@ experiments = [
 
 [project.scripts]
 # The data-preparation CLIs, in pipeline order. Each reads its default paths
-# from the environment (RAW_DATA_DIR, METADATA_PATH, MOSAIC_DIR, HOLIDAY_CSV,
-# DAYSTORE_DIR, ...) so a consumer repo sets them once.
-sf-shard-months = "stable_finance.dataset.datasets.market1t.ingest:shard_main"  # Market-1T: raw parquet -> sparse MDS, all months
-sf-write-mds = "stable_finance.dataset.datasets.market1t.ingest:main"           # Market-1T: one range, or --risk-factors
-sf-densify = "stable_finance.dataset.datasets.market1t.mosaic:densify_main"      # sparse MDS -> dense sessions
-sf-build-targets = "stable_finance.dataset.datasets.market1t.tables:main"         # per-month cross-section tables
-sf-daystore = "stable_finance.dataset.datasets.market1t.daystore:main"           # dense MDS -> day-major store
-sf-industry-map = "stable_finance.dataset.datasets.market1t.ingest:industry_main"      # Market-1T: (month, ticker) -> FF49
-sf-reshard = "stable_finance.dataset.datasets.market1t.mosaic:reshard_main"      # date-ordered copy of a month
+# from the environment (RAW_DATA_DIR, METADATA_PATH, HOLIDAY_CSV, DAYSTORE_DIR,
+# ...) so a consumer repo sets them once.
+sf-shard-months = "stable_finance.dataset.datasets.market1t.ingest:shard_main"  # Market-1T: raw parquet -> SeriesPack store, all months
+sf-ingest = "stable_finance.dataset.datasets.market1t.ingest:main"              # Market-1T: one range, or --risk-factors
+sf-build-targets = "stable_finance.dataset.datasets.market1t.tables:main"       # per-month cross-section tables
+sf-daystore = "stable_finance.dataset.datasets.market1t.daystore:main"          # Market-1T SeriesPack day store builder
+sf-industry-map = "stable_finance.dataset.datasets.market1t.ingest:industry_main"  # Market-1T: (month, ticker) -> FF49
 sf-alpaca-download = "stable_finance.dataset.datasets.alpaca.download:main"
-sf-alpaca-audit = "stable_finance.dataset.datasets.alpaca.audit:main"      # Alpaca: S&P 500 bars, by month
-sf-wrds-costs-build = "stable_finance.dataset.datasets.wrds_costs.build:main"  # stock-day costs: WRDS -> table -> Hub
-sf-wrds-costs-audit = "stable_finance.dataset.datasets.wrds_costs.audit:main"  # stock-day costs: check a table
+sf-alpaca-audit = "stable_finance.dataset.datasets.alpaca.audit:main"           # Alpaca: S&P 500 bars, by month
+sf-wrds-costs-build = "stable_finance.dataset.datasets.wrds_costs.build:main"   # stock-day costs: WRDS -> table -> Hub
+sf-wrds-costs-audit = "stable_finance.dataset.datasets.wrds_costs.audit:main"   # stock-day costs: check a table
 
 [dependency-groups]
 dev = [
     "pytest>=9.0",
+    "ruff>=0.15.0",
 ]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/stable_finance"]

@@ -1,78 +1,23 @@
-"""What each stock-day cost to trade, from WRDS Intraday Indicators: the table and its rules.
+"""What each stock-day cost to trade, from WRDS Intraday Indicators: rules and ``LookupTable`` reader.
 
-THE TABLE. One row per stock-day, one parquet file per year under
-``<root>/data/costs_YYYY.parquet``, with these columns (:data:`COLUMNS`):
-
-``date``          the trading day, ``YYYY-MM-DD`` (str)
-``ticker``        the symbol that day, CRSP / TAQ style: class shares with a dot
-                  (``BRK.B``, ``BF.A``), Nasdaq's classes as one word (``CMCSA``)
-``quoted_bp``     the quoted spread, ask - bid over the midpoint, TIME-weighted
-                  over the regular session, in basis points (WRDS
-                  ``quotedspread_percent_tw`` x 10,000). The whole spread: what
-                  a round trip pays crossing it both ways.
-``effective_bp``  the effective spread, 2 |price - mid| / mid at each trade,
-                  DOLLAR-weighted over the session's trades, in basis points
-                  (WRDS ``effectivespread_percent_dw`` x 10,000): what a round
-                  trip actually paid on that stock-day, on average.
-``efq_raw``       ``effective / quoted`` (computed from WRDS's two fractions in
-                  float32), NaN unless the stock-day is USABLE: ``0 < quoted <
-                  50%`` of the mid and ``effective > 0``. Not clipped.
-``efq``           the EFQ charged under the default rules (:func:`charged_efq`):
-                  ``efq_raw`` clipped to ``[0, 2]``, and where ``efq_raw`` is NaN
-                  the day's median of the clipped values over the usable rows.
-``efq_filled``    True where ``efq`` is that day's median, not the row's own.
-``cost_bp``       the ROUND-TRIP cost in basis points of the price: ``efq x
-                  quoted_bp``. A one-way trade pays half of it. It is the
-                  effective spread with the two rules applied (equal to
-                  ``effective_bp`` where the ratio is usable and at most 2).
-
-The rows are every stock-day of the universe they were built for that WRDS
-has a quote for; a stock-day the table does not list has no row at all.
-WRDS's spreads are averages over the whole regular session, so the bp columns
-are that day's average cost, not the cost at any one moment.
-
-THE RULES, and what each option does (defaults reproduce the stored ``efq``
-and the cost the causal-fwm-v1 policy heads were trained and graded at):
-
-``cap``   the ratio is clipped to ``[0, cap]`` (default :data:`EFQ_CAP`, 2:
-          about 3% of stock-days are over 2, the 99.9th percentile is over 10
-          -- few trades, a print far from a stale quote). ``None`` keeps the
-          raw ratio.
-``fill``  a stock-day without a usable ratio, or not in the table at all, is
-          charged ``"median"`` (default): the day's median of the clipped
-          ratio over the table's usable rows that day (0.2-0.6% of the
-          universe's stock-days); a number: that EFQ; ``None``: NaN.
-
-TWO WAYS TO CHARGE IT. With quotes (Market-1T), the measured EFQ multiplies
-the quoted spread at each decision: pass ``CostTable.on_grid("efq", ...)``
-as ``run_backtest(..., efq=...)``. Without quotes (Alpaca bars), the cost in
-basis points stands in for the spread: :func:`with_stock_day_cost` sets the
-market's ``half_spread`` to ``cost_bp / 2 / 10,000`` for each decision's
-stock-day, marked as estimated, so ``cost_model="cross"`` at ``efq=1`` (the
-config default) charges ``cost_bp / 2`` per unit of weight on each side, and
-``cost_bp`` for a round trip. Nothing else in the harness changes.
-
-DEFAULT ROOT. Readers take ``root=None`` to mean ``$WRDS_COSTS_DIR`` when it
-is set, else :data:`COSTS_HUB` (private: a token with read access is needed,
-``hf auth login``). A Hub root downloads only the years read, into
-``$STABLE_FINANCE_CACHE``.
-
-SOURCE. WRDS Intraday Indicators (``taqmsec.wrds_iid_YYYY``), computed by WRDS
-from millisecond TAQ. It is licensed data: the table is derived from it and
-is shared only with named collaborators who may use it, not redistributed.
-:mod:`stable_finance.dataset.datasets.wrds_costs.build` rebuilds it for anyone
-with WRDS access.
+``CostTable`` compiles WRDS stock-day cost parquet files into a ``MAP_SHARED``
+read-only ``stable_datasets.storage.LookupTable`` + ``Vocab`` (picklable by
+path and shared across DataLoader workers with zero per-worker heap copies).
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import os
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from stable_datasets.storage import LookupTable, Vocab
 
 from stable_finance.dataset.datasets.market1t.spec import (
     EASTERN_TIME,
@@ -85,8 +30,16 @@ from stable_finance.dataset.market import MarketData
 # ── the table ────────────────────────────────────────────────────────────────
 
 #: Stored columns, in order.
-COLUMNS = ("date", "ticker", "quoted_bp", "effective_bp", "efq_raw", "efq",
-           "efq_filled", "cost_bp")
+COLUMNS = (
+    "date",
+    "ticker",
+    "quoted_bp",
+    "effective_bp",
+    "efq_raw",
+    "efq",
+    "efq_filled",
+    "cost_bp",
+)
 
 #: The clip on the ratio (the causal-fwm-v1 default).
 EFQ_CAP = 2.0
@@ -114,11 +67,7 @@ def year_file(root: str | Path, year: int) -> Path:
 
 
 def resolve_years(root: str | Path | None, years: Iterable[int]) -> Path:
-    """A local directory holding ``root``'s files for ``years``.
-
-    A local root is returned as is. A Hub spec downloads only those years
-    (and the card) into ``$STABLE_FINANCE_CACHE`` and returns the copy.
-    """
+    """A local directory holding ``root``'s files for ``years``."""
     root = root or default_root()
     if not is_hub(root):
         return Path(root)
@@ -126,26 +75,29 @@ def resolve_years(root: str | Path | None, years: Iterable[int]) -> Path:
         from huggingface_hub import snapshot_download
     except ModuleNotFoundError as error:
         raise ModuleNotFoundError(
-            "Reading the cost table from the Hub requires `uv sync --extra hf`") from error
+            "Reading the cost table from the Hub requires `uv sync --extra hf`"
+        ) from error
     repo_type, repo_id, revision, subdir = parse_hub(str(root))
     prefix = f"{subdir}/" if subdir else ""
     patterns = [f"{prefix}data/costs_{int(y)}.parquet" for y in years] + [f"{prefix}README.md"]
     local = cache_root() / repo_id.replace("/", "--")
     if revision:
         local = local.with_name(f"{local.name}@{revision}")
-    snapshot_download(repo_id, repo_type=repo_type, revision=revision,
-                      allow_patterns=patterns, local_dir=local)
+    snapshot_download(
+        repo_id,
+        repo_type=repo_type,
+        revision=revision,
+        allow_patterns=patterns,
+        local_dir=local,
+    )
     return local / subdir if subdir else local
 
 
 # ── the rules ────────────────────────────────────────────────────────────────
 
-def usable(quoted: ArrayLike, effective: ArrayLike) -> NDArray[np.bool_]:
-    """Stock-days whose ratio is defined: ``0 < quoted < 50%`` and ``effective > 0``.
 
-    ``quoted`` and ``effective`` are fractions of the mid, as WRDS gives
-    them (bp / 10,000).
-    """
+def usable(quoted: ArrayLike, effective: ArrayLike) -> NDArray[np.bool_]:
+    """Stock-days whose ratio is defined: ``0 < quoted < 50%`` and ``effective > 0``."""
     q = np.asarray(quoted)
     e = np.asarray(effective)
     with np.errstate(invalid="ignore"):
@@ -153,12 +105,7 @@ def usable(quoted: ArrayLike, effective: ArrayLike) -> NDArray[np.bool_]:
 
 
 def raw_ratio(quoted_frac: ArrayLike, effective_frac: ArrayLike) -> NDArray[np.float32]:
-    """``effective / quoted`` in float32 where :func:`usable`, else NaN.
-
-    Both are WRDS's fractions of the mid (``..._percent_...`` columns, which
-    are fractions despite the name). The division is done in float32, as the
-    table was built.
-    """
+    """``effective / quoted`` in float32 where :func:`usable`, else NaN."""
     q = np.asarray(quoted_frac, dtype=np.float32)
     e = np.asarray(effective_frac, dtype=np.float32)
     ok = usable(q, e)
@@ -170,9 +117,16 @@ def raw_ratio(quoted_frac: ArrayLike, effective_frac: ArrayLike) -> NDArray[np.f
 def _check_rules(cap, fill) -> None:
     if cap is not None and not (np.isfinite(cap) and cap > 0):
         raise ValueError("cap must be a positive number or None")
-    if not (fill is None or fill == "median"
-            or (isinstance(fill, (int, float)) and not isinstance(fill, bool)
-                and np.isfinite(fill) and fill >= 0)):
+    if not (
+        fill is None
+        or fill == "median"
+        or (
+            isinstance(fill, (int, float))
+            and not isinstance(fill, bool)
+            and np.isfinite(fill)
+            and fill >= 0
+        )
+    ):
         raise ValueError("fill must be 'median', a non-negative number, or None")
 
 
@@ -183,11 +137,7 @@ def clip_ratio(ratio: ArrayLike, cap: float | None = EFQ_CAP) -> NDArray[np.floa
 
 
 def day_fill(clipped: NDArray[np.float32], fill="median") -> np.float32:
-    """The EFQ a day charges a stock-day without its own: see ``fill`` in the module doc.
-
-    ``clipped`` is that day's clipped ratios over the usable rows (NaN-free).
-    The median is numpy's, in float32, as the policy heads' trainer took it.
-    """
+    """The EFQ a day charges a stock-day without its own."""
     if fill is None:
         return np.float32(np.nan)
     if fill == "median":
@@ -195,13 +145,14 @@ def day_fill(clipped: NDArray[np.float32], fill="median") -> np.float32:
     return np.float32(fill)
 
 
-def charged_efq(dates: ArrayLike, ratio: ArrayLike, *, cap: float | None = EFQ_CAP,
-                fill="median") -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
-    """``(efq, filled)`` per row: the ratio after the clip, and the day's fill where it is NaN.
-
-    ``dates`` labels each row's day; the fill is computed per day from that
-    day's own usable rows.
-    """
+def charged_efq(
+    dates: ArrayLike,
+    ratio: ArrayLike,
+    *,
+    cap: float | None = EFQ_CAP,
+    fill="median",
+) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
+    """``(efq, filled)`` per row: the ratio after the clip, and the day's fill where NaN."""
     _check_rules(cap, fill)
     dates = np.asarray(dates).astype(str)
     clipped = clip_ratio(ratio, cap)
@@ -218,9 +169,13 @@ def charged_efq(dates: ArrayLike, ratio: ArrayLike, *, cap: float | None = EFQ_C
 
 # ── reading it ───────────────────────────────────────────────────────────────
 
-def load_year(year: int, root: str | Path | None = None,
-              columns: Iterable[str] | None = None):
-    """One year of the table as a pandas DataFrame, as stored (needs pandas and pyarrow)."""
+
+def load_year(
+    year: int,
+    root: str | Path | None = None,
+    columns: Iterable[str] | None = None,
+):
+    """One year of the table as a pandas DataFrame, as stored."""
     import pandas as pd
 
     local = resolve_years(root, [year])
@@ -235,112 +190,252 @@ def load_year(year: int, root: str | Path | None = None,
 
 
 def decision_dates(decisions: ArrayLike) -> NDArray[np.str_]:
-    """Each decision's trading day, ``YYYY-MM-DD`` in New York, from epoch seconds."""
+    """Each decision's trading day, ``YYYY-MM-DD`` in New York, from epoch seconds.
+
+    Vectorized via unique UTC-hour lookup: ``America/New_York`` offsets and DST
+    transitions fall strictly on whole UTC hour boundaries, so every timestamp
+    within a UTC hour shares the exact same New York calendar date.
+    """
     stamps = np.asarray(decisions)
+    if stamps.size == 0:
+        return np.empty(stamps.shape, dtype="U10")
     if stamps.dtype.kind == "M":
-        stamps = stamps.astype("datetime64[s]").astype(np.int64)
-    return np.asarray([dt.datetime.fromtimestamp(int(s), EASTERN_TIME).strftime("%Y-%m-%d")
-                       for s in stamps.tolist()])
+        sec = stamps.astype("datetime64[s]").astype(np.int64)
+    else:
+        sec = stamps.astype(np.int64, copy=False)
+    hours = np.floor_divide(sec.ravel(), 3600)
+    unique_hours, inverse = np.unique(hours, return_inverse=True)
+    hour_dates = np.array(
+        [
+            dt.datetime.fromtimestamp(int(h) * 3600, EASTERN_TIME).strftime("%Y-%m-%d")
+            for h in unique_hours.tolist()
+        ],
+        dtype="U10",
+    )
+    return hour_dates[inverse].reshape(stamps.shape)
+
+
+def _date_to_int(date: str) -> int:
+    s = str(date)[:10]
+    return int(s[:4]) * 10000 + int(s[5:7]) * 100 + int(s[8:10])
 
 
 class CostTable:
-    """The table for some years, looked up by day and ticker under explicit rules.
+    """Stock-day cost table backed by ``MAP_SHARED`` ``LookupTable`` + ``Vocab``.
 
-    ::
-
-        table = CostTable([2023])                        # $WRDS_COSTS_DIR, else the Hub
-        efq, found = table.efq("2023-03-01", ["AAPL", "MSFT", "NOTLISTED"])
-        bp = table.cost_bp("2023-03-01", ["AAPL", "MSFT"])
-
-    ``cap`` and ``fill`` are the rules of the module doc, applied to the
-    stored ``efq_raw``; the defaults give back the stored ``efq`` exactly.
-    A ticker the table does not list on a day gets the day's fill for its EFQ
-    and NaN for anything in basis points (its spread is unknown). A day the
-    table has no rows for is refused.
+    Pickles by lookup directory path so DataLoader workers share the read-only
+    mmap pages without duplicating per-day Python dicts in each worker process.
     """
 
-    def __init__(self, years: Iterable[int], root: str | Path | None = None, *,
-                 cap: float | None = EFQ_CAP, fill="median"):
+    def __init__(
+        self,
+        years: Iterable[int],
+        root: str | Path | None = None,
+        *,
+        cap: float | None = EFQ_CAP,
+        fill="median",
+        cache_dir: str | Path | None = None,
+    ):
         _check_rules(cap, fill)
         self.cap, self.fill = cap, fill
-        years = sorted({int(y) for y in years})
-        local = resolve_years(root, years)
-        self.days: dict[str, tuple] = {}
+        years_sorted = sorted({int(y) for y in years})
+        self.years = tuple(years_sorted)
+        local = resolve_years(root, years_sorted)
+
+        # Deterministic content key so repeated opens / workers share one MAP_SHARED table.
+        fingerprint_parts = [f"cap={cap!r}", f"fill={fill!r}"]
+        for year in years_sorted:
+            path = year_file(local, year)
+            if not path.is_file():
+                raise FileNotFoundError(f"{path}: no cost table for {year}")
+            stat = path.stat()
+            fingerprint_parts.append(f"{path.resolve()}:{stat.st_mtime_ns}:{stat.st_size}")
+        digest = hashlib.sha256("|".join(fingerprint_parts).encode()).hexdigest()[:20]
+
+        lookup_dir = (
+            Path(cache_dir)
+            if cache_dir is not None
+            else Path(tempfile.gettempdir()) / "stable_finance_wrds_costs" / digest
+        )
+        if not (
+            (lookup_dir / "meta.json").is_file()
+            and (lookup_dir / "tickers.vocab.json").is_file()
+            and (lookup_dir / "table").is_dir()
+        ):
+            self._build_lookup(years_sorted, local, lookup_dir)
+        self._load_lookup(lookup_dir)
+
+    @classmethod
+    def open_lookup(cls, path: str | Path) -> CostTable:
+        """Open a previously persisted ``MAP_SHARED`` ``CostTable`` directory."""
+        obj = object.__new__(cls)
+        obj._load_lookup(Path(path))
+        return obj
+
+    def _build_lookup(self, years: list[int], local: Path, out_dir: Path) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        all_tickers: list[np.ndarray] = []
+        all_date_ints: list[np.ndarray] = []
+        all_values: list[np.ndarray] = []
+        day_fills: dict[str, float] = {}
+
         for year in years:
             frame = load_year(year, local, columns=["date", "ticker", "quoted_bp", "efq_raw"])
             for day, group in frame.groupby("date", sort=True):
+                day_str = str(day)
+                d_int = _date_to_int(day_str)
                 tickers = group["ticker"].to_numpy().astype(str)
-                order = np.argsort(tickers, kind="stable")
-                quoted = group["quoted_bp"].to_numpy(np.float32)[order]
-                clipped = clip_ratio(group["efq_raw"].to_numpy(np.float32)[order], cap)
+                quoted = group["quoted_bp"].to_numpy(np.float32)
+                clipped = clip_ratio(group["efq_raw"].to_numpy(np.float32), self.cap)
                 own = np.isfinite(clipped)
-                fill_value = day_fill(clipped[own], fill)
-                efq = np.where(own, clipped, fill_value).astype(np.float32)
-                self.days[str(day)] = (tickers[order], efq, own, quoted, fill_value)
+                fill_val = day_fill(clipped[own], self.fill)
+                efq = np.where(own, clipped, fill_val).astype(np.float32)
+                day_fills[day_str] = float(fill_val)
 
-    def _lookup(self, date: str, tickers: ArrayLike):
-        if str(date) not in self.days:
+                vals = np.empty((len(tickers), 3), dtype=np.float64)
+                vals[:, 0] = efq.astype(np.float64)
+                vals[:, 1] = own.astype(np.float64)
+                vals[:, 2] = quoted.astype(np.float64)
+
+                all_tickers.append(tickers)
+                all_date_ints.append(np.full(len(tickers), d_int, dtype=np.int64))
+                all_values.append(vals)
+
+        if all_tickers:
+            tickers_cat = np.concatenate(all_tickers)
+            date_keys = np.concatenate(all_date_ints)
+            values_cat = np.concatenate(all_values, axis=0)
+            unique_tickers = sorted(set(tickers_cat.tolist()))
+        else:
+            tickers_cat = np.empty(0, dtype=str)
+            date_keys = np.empty(0, dtype=np.int64)
+            values_cat = np.empty((0, 3), dtype=np.float64)
+            unique_tickers = []
+
+        vocab = Vocab.write(out_dir / "tickers.vocab.json", unique_tickers, overwrite=True)
+        group_ids = (
+            vocab.encode(tickers_cat).astype(np.int32)
+            if len(tickers_cat)
+            else np.empty(0, dtype=np.int32)
+        )
+        LookupTable.write(
+            out_dir / "table",
+            group_ids,
+            date_keys,
+            values_cat,
+            dtype=np.float64,
+            duplicate="last",
+            overwrite=True,
+        )
+        meta = {
+            "years": list(years),
+            "cap": self.cap,
+            "fill": self.fill,
+            "day_fills": day_fills,
+        }
+        (out_dir / "meta.json").write_text(json.dumps(meta))
+
+    def _load_lookup(self, lookup_dir: Path) -> None:
+        self.lookup_dir = Path(lookup_dir)
+        meta = json.loads((self.lookup_dir / "meta.json").read_text())
+        self.years = tuple(int(y) for y in meta["years"])
+        self.cap = meta["cap"]
+        self.fill = meta["fill"]
+        self._day_fills: dict[str, np.float32] = {
+            str(d): np.float32(v) for d, v in meta["day_fills"].items()
+        }
+        self._day_fills_by_int: dict[int, np.float32] = {
+            _date_to_int(d): v for d, v in self._day_fills.items()
+        }
+        self.vocab = Vocab.open(self.lookup_dir / "tickers.vocab.json")
+        self.table = LookupTable.open(self.lookup_dir / "table")
+
+    def __reduce__(self):
+        return (CostTable.open_lookup, (str(self.lookup_dir),))
+
+    def _day_fill_for(self, date: str) -> np.float32:
+        key = str(date)
+        if key not in self._day_fills:
             raise KeyError(f"{date}: the cost table has no rows that day")
-        names, efq, own, quoted, fill_value = self.days[str(date)]
-        tickers = np.asarray(tickers).astype(str)
-        at = np.searchsorted(names, tickers).clip(max=max(len(names) - 1, 0))
-        hit = (names[at] == tickers) if len(names) else np.zeros(len(tickers), bool)
-        return at, hit, efq, own, quoted, fill_value
+        return self._day_fills[key]
+
+    def _lookup_day(self, date: str, tickers: ArrayLike) -> tuple[NDArray[np.float64], np.float32]:
+        fill_value = self._day_fill_for(date)
+        arr = np.asarray(tickers, dtype=str)
+        if not len(arr):
+            return np.empty((0, 3), dtype=np.float64), fill_value
+        group_ids = self.vocab.encode(arr, missing=-1).astype(np.int32)
+        key = np.int64(_date_to_int(str(date)))
+        vals = self.table.lookup(group_ids, key, fill_value=np.nan)
+        return vals, fill_value
 
     def efq(self, date: str, tickers: ArrayLike) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
-        """``(efq, own)``: each ticker's charged EFQ that day, and whether it is its own ratio.
-
-        ``own`` is False where the day's fill was charged: the ticker is not
-        in the table that day, or its row has no usable ratio.
-        """
-        at, hit, efq, own, _, fill_value = self._lookup(date, tickers)
-        return (np.where(hit, efq[at], fill_value).astype(np.float32),
-                hit & own[at])
+        """``(efq, own)``: each ticker's charged EFQ that day, and whether it is its own ratio."""
+        vals, fill_value = self._lookup_day(date, tickers)
+        if not len(vals):
+            return np.empty(0, dtype=np.float32), np.empty(0, dtype=bool)
+        hit = np.isfinite(vals[:, 1])
+        efq = np.where(hit, vals[:, 0], float(fill_value)).astype(np.float32)
+        own = hit & (vals[:, 1] > 0.5)
+        return efq, own
 
     def quoted_bp(self, date: str, tickers: ArrayLike) -> NDArray[np.float64]:
         """Each ticker's session quoted spread in bp that day; NaN where not listed."""
-        at, hit, _, _, quoted, _ = self._lookup(date, tickers)
-        return np.where(hit, quoted[at].astype(np.float64), np.nan)
+        vals, _ = self._lookup_day(date, tickers)
+        if not len(vals):
+            return np.empty(0, dtype=np.float64)
+        return np.asarray(vals[:, 2], dtype=np.float64)
 
     def cost_bp(self, date: str, tickers: ArrayLike) -> NDArray[np.float64]:
-        """Each ticker's ROUND-TRIP cost that day in bp of the price: ``efq x quoted_bp``.
-
-        NaN where the table does not list the ticker that day: its spread is
-        unknown, and the backtest reads NaN as a name that cannot be traded.
-        """
+        """Each ticker's ROUND-TRIP cost that day in bp of the price: ``efq x quoted_bp``."""
         efq, _ = self.efq(date, tickers)
         return efq.astype(np.float64) * self.quoted_bp(date, tickers)
 
-    def on_grid(self, field: str, decisions: ArrayLike, assets: ArrayLike) -> NDArray[np.float64]:
-        """``(decision, asset)`` array of ``field`` for each decision's stock-day.
-
-        ``field`` is ``"efq"``, ``"quoted_bp"`` or ``"cost_bp"``; ``decisions``
-        are epoch seconds (or ``datetime64``), dated in New York.
-        """
-        reader = {"efq": lambda d, a: self.efq(d, a)[0], "quoted_bp": self.quoted_bp,
-                  "cost_bp": self.cost_bp}.get(field)
-        if reader is None:
+    def on_grid(
+        self,
+        field: str,
+        decisions: ArrayLike,
+        assets: ArrayLike,
+    ) -> NDArray[np.float64]:
+        """``(decision, asset)`` array of ``field`` via one vectorized ``LookupTable`` lookup."""
+        if field not in ("efq", "quoted_bp", "cost_bp"):
             raise ValueError(f"field {field!r}; expected efq, quoted_bp or cost_bp")
         dates = decision_dates(decisions)
-        assets = np.asarray(assets).astype(str)
-        out = np.full((len(dates), len(assets)), np.nan)
-        for day in np.unique(dates):
-            out[dates == day] = reader(day, assets)
-        return out
+        assets_arr = np.asarray(assets, dtype=str)
+        if not len(dates) or not len(assets_arr):
+            return np.empty((len(dates), len(assets_arr)), dtype=np.float64)
+
+        uniq_dates, inv = np.unique(dates, return_inverse=True)
+        uniq_keys = np.empty(len(uniq_dates), dtype=np.int64)
+        uniq_fills = np.empty(len(uniq_dates), dtype=np.float64)
+        for i, d in enumerate(uniq_dates.tolist()):
+            uniq_fills[i] = float(self._day_fill_for(d))
+            uniq_keys[i] = _date_to_int(d)
+
+        asset_ids = self.vocab.encode(assets_arr, missing=-1).astype(np.int32)
+        # Single vectorized 2D broadcast lookup on unique trading dates, then scatter via inv.
+        vals = self.table.lookup(asset_ids[None, :], uniq_keys[:, None], fill_value=np.nan)
+        hit = np.isfinite(vals[:, :, 1])
+        efq_u = np.where(hit, vals[:, :, 0], uniq_fills[:, None]).astype(np.float32).astype(np.float64)
+        quoted_u = vals[:, :, 2]
+
+        if field == "efq":
+            out_u = efq_u
+        elif field == "quoted_bp":
+            out_u = quoted_u
+        else:
+            out_u = efq_u * quoted_u
+        return out_u[inv]
 
 
 def with_stock_day_cost(market: MarketData, table: CostTable) -> MarketData:
-    """``market`` with its ``half_spread`` replaced by half each stock-day's ``cost_bp``.
-
-    For data without quotes: ``half_spread = cost_bp / 2 / 10,000``, a
-    fraction of the price, marked as estimated. Under ``cost_model="cross"``
-    at ``efq=1`` (the config default) a trade then pays ``cost_bp / 2`` bp
-    per unit of weight, a round trip ``cost_bp``. A name the table does not
-    list that day is NaN: not tradable at that decision. Every other column
-    of ``market`` is kept as it was.
-    """
+    """``market`` with its ``half_spread`` replaced by half each stock-day's ``cost_bp``."""
     half = table.on_grid("cost_bp", market.decisions, market.assets) / (2 * BP)
     columns = dict(market.columns)
     columns["half_spread"] = half
-    return MarketData(columns, market.decisions, market.assets,
-                      market.estimated | {"half_spread"})
+    return MarketData(
+        columns,
+        market.decisions,
+        market.assets,
+        market.estimated | {"half_spread"},
+    )

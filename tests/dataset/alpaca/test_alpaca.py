@@ -132,7 +132,10 @@ def test_a_month_downloads_resumes_and_loads_for_evaluation(tmp_path):
                        today=dt.date(2024, 4, 1), log=lambda *_: None)
 
     frame = load_month("2024-03", tmp_path)
-    assert len(frame["timestamp"]) == 4 * 600 and np.all(np.diff(frame["timestamp"]) >= 0)
+    assert len(frame["timestamp"]) == 4 * 600
+    # Monthly Parquet and load_month return rows sorted by (ticker, timestamp).
+    t_names, t_ts = frame["ticker"], frame["timestamp"]
+    assert np.all((t_names[:-1] < t_names[1:]) | ((t_names[:-1] == t_names[1:]) & (t_ts[:-1] <= t_ts[1:])))
     pit = load_month("2024-03", tmp_path, point_in_time=True)
     assert set(pit["ticker"][pit["timestamp"] > session_epochs("2024-03-11", "00:00", "00:00")[0]]) \
         == {"AAA", "CCC"}

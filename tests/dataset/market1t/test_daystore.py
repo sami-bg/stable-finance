@@ -5,9 +5,8 @@ import json
 
 import numpy as np
 import pytest
-
-pytest.importorskip("streaming")   # the MDS extra (`uv sync --extra mds`)
-from helpers import IdentityStats as _IdentityStats, market1t_store
+from helpers import IdentityStats as _IdentityStats
+from helpers import market1t_store
 
 from stable_finance import forward_returns_from_days, market_from_days
 from stable_finance.dataset import (
@@ -23,17 +22,14 @@ from stable_finance.dataset import (
 )
 from stable_finance.dataset.datasets.market1t.daystore import (
     DayRecord,
-    convert_month,
+    convert_month_records,
     discover_days,
     iter_span_records,
     materialize_objective,
 )
-from stable_finance.dataset.datasets.market1t.mosaic import DENSE_MDS_COLUMNS, MDS_COLUMNS
 from stable_finance.dataset.datasets.market1t.spec import timeline_bounds_est
 from stable_finance.dataset.objective import cross_section_transforms
 from stable_finance.dataset.outcomes import anchor_indices
-
-
 
 DATES = ("2023-01-03", "2023-01-04")
 
@@ -68,51 +64,50 @@ def _session(rng, n_rows, seed_price):
 
 
 @pytest.fixture(scope="module")
-def mosaic(tmp_path_factory):
-    """A shuffled dense month plus its sparse twin (for the anchor tables)."""
-    pytest.importorskip("streaming")
-    from streaming import MDSWriter
-
-    root = tmp_path_factory.mktemp("mosaic")
-    dense, sparse = root / "dense" / "2023" / "01", root / "sparse" / "2023" / "01"
+def month_records():
+    """Synthetic dense ticker-day records for two trading dates."""
     rng = np.random.default_rng(7)
     records = []
+    by_date: dict[str, list[dict]] = {}
     for d, date in enumerate(DATES):
-        ts_open, ts_close = timeline_bounds_est(date)
+        ts_open, _ = timeline_bounds_est(date)
+        day_recs = []
         for t, ticker in enumerate(TICKERS):
             # One late starter (a trimmed grid) and one stub too short to
             # enter any cross-section.
             first = 5_000 if ticker == "CCC" else (ROWS - 4 if ticker == "FFF" else 0)
             f = _session(rng, ROWS - first, 20.0 + 15 * t + d)
-            records.append({"ticker": ticker, "date": date,
-                            "grid_start": ts_open + first, "features": f})
-    order = rng.permutation(len(records))
-    with MDSWriter(out=str(dense), columns=DENSE_MDS_COLUMNS, compression="zstd",
-                   size_limit=1 << 22) as w:
-        for i in order:
-            w.write(records[i])
-    with MDSWriter(out=str(sparse), columns=MDS_COLUMNS, compression="zstd",
-                   size_limit=1 << 22) as w:
-        for i in order:
-            r = records[i]
-            w.write({"ticker": r["ticker"], "date": r["date"],
-                     "ts_interval": (r["grid_start"] + np.arange(len(r["features"]))).astype(np.int32),
-                     "features": r["features"]})
-    return {"dense": dense, "sparse": sparse, "records": records, "root": root}
+            rec = {
+                "ticker": ticker,
+                "date": date,
+                "grid_start": ts_open + first,
+                "features": f,
+            }
+            records.append(rec)
+            day_recs.append(rec)
+        by_date[date] = day_recs
+    return {"records": records, "by_date": by_date}
 
 
 @pytest.fixture(scope="module")
-def store(mosaic, tmp_path_factory):
+def store(month_records, tmp_path_factory):
     out = tmp_path_factory.mktemp("daystore")
-    convert_month(mosaic["dense"], out, None, verify_every=1, log=lambda m: None)
+    convert_month_records(
+        sorted(month_records["by_date"].items()),
+        "2023-01",
+        out,
+        None,
+        verify_every=1,
+        log=lambda m: None,
+    )
     return out
 
 
-def test_every_ticker_day_is_present_once_and_byte_identical(mosaic, store):
+def test_every_ticker_day_is_present_once_and_byte_identical(month_records, store):
     days = discover_days(store, "2023-01-01", "2023-01-31")
     assert [d.name for d in days] == list(DATES)
     seen = set()
-    by_key = {(r["ticker"], r["date"]): r for r in mosaic["records"]}
+    by_key = {(r["ticker"], r["date"]): r for r in month_records["records"]}
     for rec in iter_span_records(store, "2023-01-01", "2023-01-31"):
         key = (rec["ticker"], rec["date"])
         assert key not in seen
@@ -140,7 +135,7 @@ def test_the_grid_is_nan_before_the_first_quote_and_dense_after(store):
         day.window([0], ROWS - 10, 100)
 
 
-def test_raw_targets_are_anchor_targets_of_each_record(store, mosaic):
+def test_raw_targets_are_anchor_targets_of_each_record(store):
     day = DayRecord(store / "2023" / "01" / DATES[1])
     raw = day.targets_array("raw")
     assert raw.shape == (len(anchor_indices()), len(TICKERS), 3, 6)
@@ -165,14 +160,14 @@ def test_raw_targets_are_anchor_targets_of_each_record(store, mosaic):
     assert np.isnan(day.targets("raw", 17, [0], ["return"], [900])).all()   # off-lattice
 
 
-def test_transforms_agree_with_the_anchor_tables(store, mosaic, tmp_path):
+def test_transforms_agree_with_the_anchor_tables(store, tmp_path):
     """The uniform/zscore/rank stored here == what AnchorTargetStats returns
     from a build_targets table on the same month, per (ticker, anchor)."""
     from stable_finance.dataset.datasets.market1t.tables import build_month
 
     holidays = tmp_path / "holidays.csv"
     holidays.write_text("date,status,start_time,end_time\n")
-    table = build_month("2023-01", mosaic["sparse"], tmp_path / "xs", str(holidays), 1)
+    table = build_month("2023-01", store / "2023" / "01", tmp_path / "xs", str(holidays), 1)
     stats = AnchorTargetStats(table)
     for date in DATES:
         day = DayRecord(store / "2023" / "01" / date)
@@ -384,7 +379,7 @@ def test_market_from_days_reads_what_every_execution_model_needs(tmp_path):
     assert market.level == "book"
     k = 10
     row = second.anchor_row(int(second.anchors[k]))
-    bid, ask, bsz, asz, vol, vwap = (second.schema.role_index(r) for r in (
+    bid, ask, bsz, _asz, vol, vwap = (second.schema.role_index(r) for r in (
         "bid_price", "ask_price", "bid_size", "ask_size", "volume", "vwap"))
     f = np.asarray(second.features, dtype=np.float64)
     np.testing.assert_allclose(market.get("bid_price")[k], f[:, bid, row])

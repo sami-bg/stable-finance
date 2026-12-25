@@ -46,7 +46,10 @@ def market1t_store(root, dates=("2023-01-03",), n_tickers: int = 24, *, seed: in
     for a cross-section to clear MIN_NAMES.
     """
     from stable_finance.dataset.datasets.market1t.daystore import (
-        build_day, month_dir, write_day, write_month_index,
+        build_day,
+        month_dir,
+        write_day,
+        write_month_index,
     )
     from stable_finance.dataset.datasets.market1t.spec import timeline_bounds_est
 
@@ -63,7 +66,7 @@ def market1t_store(root, dates=("2023-01-03",), n_tickers: int = 24, *, seed: in
                                                           20.0 + k + d)})
         arrays = build_day(records, date, None, objective=objective)
         mdir = month_dir(root, date[:7]); mdir.mkdir(parents=True, exist_ok=True)
-        entries.setdefault(mdir, []).append(write_day(mdir / date, arrays, compress=False))
+        entries.setdefault(mdir, []).append(write_day(mdir / date, arrays, compression=None))
         paths.append(mdir / date)
     for mdir, month_entries in entries.items():
         write_month_index(mdir, month_entries)

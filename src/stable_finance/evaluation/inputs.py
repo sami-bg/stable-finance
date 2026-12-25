@@ -133,6 +133,83 @@ def _estimated_half_spread(stamps, high, low, close, when, lookback):
     return np.sqrt(np.maximum(mean, 0.0)) / 2
 
 
+def _extract_asset_ids(
+    frame: Mapping,
+    asset: str | None,
+    columns: list[str],
+    n_rows: int,
+) -> tuple[NDArray[np.int32], NDArray[np.str_]]:
+    """Return ``(asset_ids: int32[N], sorted_assets: str[M])`` without scanning strings per asset.
+
+    Handles string arrays, dictionary-encoded PyArrow arrays, pandas
+    Categoricals, and integer ID columns paired with a ``"tickers"`` vocab.
+    """
+    if asset is None or asset not in columns:
+        return np.zeros(n_rows, dtype=np.int32), np.array(["series"], dtype=str)
+
+    raw = frame[asset]
+
+    # PyArrow DictionaryArray / ChunkedArray of dictionaries.
+    if hasattr(raw, "combine_chunks") and hasattr(raw, "type"):
+        import pyarrow as pa
+
+        if pa.types.is_dictionary(raw.type):
+            combined = raw.combine_chunks()
+            vocab = np.asarray(combined.dictionary.to_pylist(), dtype=str)
+            ids = np.asarray(combined.indices.to_numpy(zero_copy_only=False), dtype=np.int32)
+            return _canonicalize_vocab_ids(ids, vocab)
+        raw = raw.to_numpy(zero_copy_only=False)
+    elif hasattr(raw, "dictionary") and hasattr(raw, "indices"):
+        vocab = np.asarray(raw.dictionary.to_pylist(), dtype=str)
+        ids = np.asarray(raw.indices.to_numpy(zero_copy_only=False), dtype=np.int32)
+        return _canonicalize_vocab_ids(ids, vocab)
+
+    # pandas Categorical / Series with CategoricalDtype.
+    cat = getattr(raw, "cat", None)
+    if cat is not None:
+        vocab = np.asarray(cat.categories, dtype=str)
+        ids = np.asarray(cat.codes, dtype=np.int32)
+        return _canonicalize_vocab_ids(ids, vocab)
+
+    arr = np.asarray(raw)
+    if arr.dtype.kind in "iu" and "tickers" in columns:
+        vocab = np.asarray(frame["tickers"], dtype=str)
+        return _canonicalize_vocab_ids(arr.astype(np.int32, copy=False), vocab)
+
+    labels = arr.astype(str, copy=False)
+    assets, ids = np.unique(labels, return_inverse=True)
+    return ids.astype(np.int32, copy=False), assets
+
+
+def _canonicalize_vocab_ids(
+    ids: NDArray[np.int32],
+    vocab: NDArray[np.str_],
+) -> tuple[NDArray[np.int32], NDArray[np.str_]]:
+    """Restrict ``vocab`` to observed IDs in sorted lexicographical order."""
+    if not len(ids):
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=str)
+    present = np.unique(ids)
+    names = vocab[present]
+    order = np.argsort(names, kind="stable")
+    assets = names[order]
+    # Fast path: vocab already sorted and dense.
+    if len(present) == len(vocab) and np.array_equal(present, np.arange(len(vocab))) and np.array_equal(order, present):
+        return ids, assets
+    remap = np.full(len(vocab), -1, dtype=np.int32)
+    remap[present[order]] = np.arange(len(assets), dtype=np.int32)
+    return remap[ids], assets
+
+
+def _is_sorted_by_asset_time(ids: NDArray[np.int32], stamps: NDArray[np.int64]) -> bool:
+    if len(ids) <= 1:
+        return True
+    diff_id = ids[1:] - ids[:-1]
+    if (diff_id < 0).any():
+        return False
+    same = diff_id == 0
+    return bool(not same.any() or (stamps[1:][same] >= stamps[:-1][same]).all())
+
+
 def evaluation_inputs(
     frame: Mapping,
     schema: FeatureSchema,
@@ -182,15 +259,19 @@ def evaluation_inputs(
     annualized by 252 and in percent, and both NaN with fewer than twenty
     days. ``time_trend``, months since June 1926, comes from the decisions.
     """
-    columns = list(frame.columns) if hasattr(frame, "columns") else list(frame.keys())
+    if hasattr(frame, "column_names"):
+        columns = list(frame.column_names)
+    elif hasattr(frame, "columns"):
+        columns = list(frame.columns)
+    else:
+        columns = list(frame.keys())
     missing = [c for c in (time, *schema.columns) if c not in columns]
     if missing:
         raise KeyError(f"table has no columns {missing}")
     price = resolve_price(schema, price)
     stamps = epoch_seconds(frame[time])
-    values = np.column_stack([np.asarray(frame[c], dtype=np.float64) for c in schema.columns])
-    labels = (np.asarray(frame[asset]).astype(str) if asset is not None and asset in columns
-              else np.full(len(stamps), "series"))
+    asset_ids, assets = _extract_asset_ids(frame, asset, columns, len(stamps))
+    raw_cols = [np.asarray(frame[c]) for c in schema.columns]
     when = epoch_seconds(np.asarray(decisions))
     hs = np.asarray(horizons, dtype=np.int64).ravel()
     if when.ndim != 1 or not len(when) or not len(hs) or (hs <= 0).any():
@@ -222,7 +303,6 @@ def evaluation_inputs(
         raise ValueError("adv_lookback needs a price: vwap, close or mid")
     buy_role, sell_role = next(((b, s) for b, s in (("ask_price", "bid_price"), ("low", "high"))
                                 if schema.has(b, s)), (None, None))
-    assets = np.unique(labels)
     roles = tuple(schema.role_map)
     returns = np.full((len(when), len(assets), len(hs)), np.nan)
     market = np.full((len(roles), len(when), len(assets)), np.nan)
@@ -232,10 +312,39 @@ def evaluation_inputs(
     arrival = np.full((4, len(when), len(assets)), np.nan)   # bid, ask, bid size, ask size
     daily = []                                   # per asset: (day end stamps, returns)
     role_columns = [schema.role_index(r) for r in roles]
-    for j, name in enumerate(assets):
-        rows = np.flatnonzero(labels == name)
-        order = rows[np.argsort(stamps[rows], kind="stable")]
-        ts, x = stamps[order], values[order]
+
+    # Single O(N log N) sort (or O(N) zero-copy fast path when already (ticker, timestamp)-sorted)
+    # followed by O(1) span slicing per ticker instead of O(N_assets * N_rows) string scans.
+    already_sorted = _is_sorted_by_asset_time(asset_ids, stamps)
+    if already_sorted:
+        sorted_ids = asset_ids
+        sorted_stamps = stamps
+        order = None
+    else:
+        order = np.lexsort((stamps, asset_ids))
+        sorted_ids = asset_ids[order]
+        sorted_stamps = stamps[order]
+
+    if len(sorted_ids):
+        uniq_ids, span_starts = np.unique(sorted_ids, return_index=True)
+        span_stops = np.r_[span_starts[1:], len(sorted_ids)]
+    else:
+        uniq_ids = np.empty(0, dtype=np.int32)
+        span_starts = np.empty(0, dtype=np.int64)
+        span_stops = np.empty(0, dtype=np.int64)
+
+    n_cols = len(schema.columns)
+    for j, lo_s, hi_s in zip(uniq_ids.tolist(), span_starts.tolist(), span_stops.tolist()):
+        ts = sorted_stamps[lo_s:hi_s]
+        if order is None:
+            x = np.empty((hi_s - lo_s, n_cols), dtype=np.float64)
+            for c_idx, col in enumerate(raw_cols):
+                x[:, c_idx] = col[lo_s:hi_s]
+        else:
+            idx_slice = order[lo_s:hi_s]
+            x = np.empty((hi_s - lo_s, n_cols), dtype=np.float64)
+            for c_idx, col in enumerate(raw_cols):
+                x[:, c_idx] = col[idx_slice]
         p = price_values(x, schema, price)
         w = (np.nan_to_num(x[:, schema.role_index("volume")], nan=0.0) if price == "vwap"
              else np.isfinite(p).astype(np.float64))
@@ -276,22 +385,22 @@ def evaluation_inputs(
                         ts, size, np.isfinite(size).astype(np.float64),
                         when + delay_seconds - depth_seconds, depth_seconds)
     realized = ForwardReturns(returns, when, assets, hs)
-    columns = {role: market[k] for k, role in enumerate(roles)}
-    columns["window_best_buy"], columns["window_best_sell"] = best
+    columns_out = {role: market[k] for k, role in enumerate(roles)}
+    columns_out["window_best_buy"], columns_out["window_best_sell"] = best
     if quoted:
-        columns["exec_bid_price"], columns["exec_ask_price"] = arrival[0], arrival[1]
+        columns_out["exec_bid_price"], columns_out["exec_ask_price"] = arrival[0], arrival[1]
     if sized:
-        columns["book_bid_price"], columns["book_ask_price"] = arrival[0][..., None], arrival[1][..., None]
-        columns["book_bid_size"], columns["book_ask_size"] = arrival[2][..., None], arrival[3][..., None]
+        columns_out["book_bid_price"], columns_out["book_ask_price"] = arrival[0][..., None], arrival[1][..., None]
+        columns_out["book_bid_size"], columns_out["book_ask_size"] = arrival[2][..., None], arrival[3][..., None]
     if spread_lookback is not None:
-        columns["half_spread"] = estimated
+        columns_out["half_spread"] = estimated
     if adv_lookback is not None:
-        columns["adv"] = adv
+        columns_out["adv"] = adv
     if vol_lookback is not None:
-        columns["idio_vol"], columns["market_vol"] = volatilities(daily, when, vol_lookback)
-        columns["time_trend"] = np.broadcast_to(months_since_1926(when)[:, None],
-                                                (len(when), len(assets))).copy()
-    data = MarketData(columns, when, assets,
+        columns_out["idio_vol"], columns_out["market_vol"] = volatilities(daily, when, vol_lookback)
+        columns_out["time_trend"] = np.broadcast_to(months_since_1926(when)[:, None],
+                                                    (len(when), len(assets))).copy()
+    data = MarketData(columns_out, when, assets,
                       frozenset({"half_spread"}) if spread_lookback is not None else frozenset())
     return realized, data
 

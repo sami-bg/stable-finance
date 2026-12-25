@@ -41,7 +41,6 @@ import numpy as np
 
 from stable_finance import ForwardReturns, MarketData
 from stable_finance.dataset.datasets.market1t.daystore import (
-    FEATURES,
     DayRecord,
     discover_days,
     forward_returns_from_days,
@@ -86,10 +85,11 @@ def _ratio_return(now: np.ndarray, then: np.ndarray) -> np.ndarray:
 def decision_features(record: DayRecord) -> np.ndarray:
     """``(anchors, tickers, features)`` causal features at each decision."""
     schema = record.schema
-    take = lambda role: np.asarray(record.features[:, schema.role_index(role), :],
-                                   dtype=np.float32)
-    bid, ask = take("bid_price"), take("ask_price")
-    bid_size, ask_size, volume = take("bid_size"), take("ask_size"), take("volume")
+    roles = ("bid_price", "ask_price", "bid_size", "ask_size", "volume")
+    cols = [schema.role_index(r) for r in roles]
+    idx = np.arange(record.n_tickers, dtype=np.int64)
+    block = record.window(idx, 0, record.rows, channels=cols)
+    bid, ask, bid_size, ask_size, volume = (block[:, k, :] for k in range(len(roles)))
     live = np.arange(record.rows)[None, :] >= record.first_row[:, None]
     quoted = live & np.isfinite(bid) & np.isfinite(ask) & (bid > 0) & (ask >= bid)
     mid = np.where(quoted, (bid + ask) / 2, np.nan).astype(np.float32)
@@ -136,7 +136,7 @@ def decision_features(record: DayRecord) -> np.ndarray:
 
 
 def build_day(date: str, out: Path) -> Path:
-    """Unpack one day, cache what the experiments need, delete the unpack."""
+    """Cache one day's decision-time features, quotes, and realized returns."""
     target = out / f"{date}.npz"
     if target.is_file():
         return target
@@ -148,16 +148,15 @@ def build_day(date: str, out: Path) -> Path:
     by_ticker = {t: i for i, t in enumerate(record.tickers.astype(str))}
     columns = np.array([by_ticker[t] for t in market.assets.astype(str)])
     features = features[:, columns]
-    np.savez(target,
-             decisions=realized.decisions, assets=realized.assets,
-             horizons=realized.horizons,
-             realized=realized.values.astype(np.float32),
-             features=features,
-             **{q: market.get(q).astype(np.float32) for q in QUANTITIES})
-    del record, market                     # releases the memmap of the unpacked day
-    unpacked = Path(day) / FEATURES
-    if unpacked.is_file():
-        unpacked.unlink()
+    np.savez(
+        target,
+        decisions=realized.decisions,
+        assets=realized.assets,
+        horizons=realized.horizons,
+        realized=realized.values.astype(np.float32),
+        features=features,
+        **{q: market.get(q).astype(np.float32) for q in QUANTITIES},
+    )
     return target
 
 
