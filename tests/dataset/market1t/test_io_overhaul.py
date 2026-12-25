@@ -78,12 +78,16 @@ def _build_synthetic_days(dates, n_tickers=24, *, seed=11, late=()):
         recs = []
         for k, ticker in enumerate(tickers):
             first = 5_000 if ticker in late else 0
-            recs.append({
-                "ticker": ticker,
-                "date": date,
-                "grid_start": ts_open + first,
-                "features": market1t_features(rng, ts_close - ts_open - first, 25.0 + k + 0.5 * d),
-            })
+            recs.append(
+                {
+                    "ticker": ticker,
+                    "date": date,
+                    "grid_start": ts_open + first,
+                    "features": market1t_features(
+                        rng, ts_close - ts_open - first, 25.0 + k + 0.5 * d
+                    ),
+                }
+            )
         out.append(build_day(recs, date, None))
     return out
 
@@ -93,7 +97,9 @@ def _build_synthetic_days(dates, n_tickers=24, *, seed=11, late=()):
 
 def test_prior_vwaps_no_read_amplification_and_sidecar_parity(tmp_path):
     """Direct slicing reads only (count, vwap) x window and matches precomputed sidecar bit-for-bit."""
-    (day_path,) = market1t_store(tmp_path, ["2023-01-03"], n_tickers=10, seed=3, late=("T01",))
+    (day_path,) = market1t_store(
+        tmp_path, ["2023-01-03"], n_tickers=10, seed=3, late=("T01",)
+    )
     record = DayRecord(day_path)
     full_grid = record.features.copy()
 
@@ -158,7 +164,9 @@ def test_compact_sidecars_avoid_opening_1hz_pack(tmp_path):
     vol_col = records[0].schema.role_index("volume")
     vwap_col = records[0].schema.role_index("vwap")
     expected_close = 0.5 * (f[:, bid_col, -1] + f[:, ask_col, -1])
-    expected_dollars = np.nan_to_num(f[:, vol_col] * f[:, vwap_col], nan=0.0).sum(axis=1)
+    expected_dollars = np.nan_to_num(f[:, vol_col] * f[:, vwap_col], nan=0.0).sum(
+        axis=1
+    )
     np.testing.assert_allclose(closes_sidecar, expected_close, rtol=1e-12)
     np.testing.assert_allclose(dollars_sidecar, expected_dollars, rtol=1e-12)
     assert market.level == "book"
@@ -248,7 +256,9 @@ def test_vectorized_volatilities_matches_nested_cov():
         ok = np.isfinite(ret[:, j])
         daily.append((days_arr[ok], ends_arr[ok], ret[ok, j]))
     # Repeat decision timestamps across intraday decisions sharing one trading day.
-    when = np.repeat(ends_arr, 3) + np.tile(np.array([60, 1800, 3600], dtype=np.int64), n_days)
+    when = np.repeat(ends_arr, 3) + np.tile(
+        np.array([60, 1800, 3600], dtype=np.int64), n_days
+    )
     lookback = 25 * 86_400
 
     got_idio, got_mkt = volatilities(daily, when, lookback=lookback, min_days=15)
@@ -276,7 +286,9 @@ def test_vectorized_volatilities_matches_nested_cov():
             ref_idio[t, j] = np.std(resid, ddof=2) * scale
 
     np.testing.assert_allclose(got_mkt, ref_mkt, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(got_idio, ref_idio, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_idio, ref_idio, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 # ── 2. Market1TStore: SeriesPack local + CachedSource + zstd/lz4/None ────────
@@ -356,8 +368,12 @@ def test_cross_sectional_cell_sampler_splits_feasibility_mixing_and_resume(tmp_p
         "2023-01-11",
         "2023-01-12",
     )
-    day_arrays = _build_synthetic_days(dates, n_tickers=24, seed=21, late=("T00", "T01"))
-    store = Market1TStore.write(tmp_path / "store", day_arrays, compression="zstd", overwrite=True)
+    day_arrays = _build_synthetic_days(
+        dates, n_tickers=24, seed=21, late=("T00", "T01")
+    )
+    store = Market1TStore.write(
+        tmp_path / "store", day_arrays, compression="zstd", overwrite=True
+    )
 
     # Chronological splits guardrails
     splits = chronological_splits(dates, train_end="2023-01-09", val_end="2023-01-10")
@@ -475,7 +491,9 @@ def test_cross_sectional_cell_sampler_splits_feasibility_mixing_and_resume(tmp_p
 def test_financial_view_reducer_parity_and_nan_quote_semantics(tmp_path):
     dates = ("2023-01-03", "2023-01-04")
     day_arrays = _build_synthetic_days(dates, n_tickers=16, seed=31)
-    store = Market1TStore.write(tmp_path / "store", day_arrays, compression="zstd", overwrite=True)
+    store = Market1TStore.write(
+        tmp_path / "store", day_arrays, compression="zstd", overwrite=True
+    )
 
     sampler = CrossSectionalCellSampler(
         store,
@@ -486,13 +504,17 @@ def test_financial_view_reducer_parity_and_nan_quote_semantics(tmp_path):
         seed=55,
     )
     groups = build_norm_groups(store.schema)
-    reducer = FinancialViewReducer(schema=store.schema, groups=groups, device="cpu", out_dtype=torch.float64)
+    reducer = FinancialViewReducer(
+        schema=store.schema, groups=groups, device="cpu", out_dtype=torch.float64
+    )
 
     for cell in list(sampler)[:4]:
         # Compare against NumPy reference build_cell_views
         reduced, stats = read_and_reduce_cell(store, cell, reducer, share=True)
         assert stats.bytes_read > 0
-        raw_win = store.window(cell.day_id, cell.local_indices, cell.draw.start_row, cell.draw.window)
+        raw_win = store.window(
+            cell.day_id, cell.local_indices, cell.draw.start_row, cell.draw.window
+        )
         prior = store.prior_vwap(cell.day_id, cell.local_indices, cell.draw.start_row)
         ref_views, ref_stats = build_cell_views(
             None,
@@ -503,20 +525,39 @@ def test_financial_view_reducer_parity_and_nan_quote_semantics(tmp_path):
             window=raw_win,
             prior=prior,
         )
-        np.testing.assert_allclose(reduced.views.numpy(), ref_views, rtol=1e-11, atol=1e-12)
-        np.testing.assert_allclose(reduced.normalization_means.numpy(), ref_stats[:, :, 0], rtol=1e-11, atol=1e-12)
-        np.testing.assert_allclose(reduced.normalization_scales.numpy(), ref_stats[:, :, 1], rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(
+            reduced.views.numpy(), ref_views, rtol=1e-11, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            reduced.normalization_means.numpy(),
+            ref_stats[:, :, 0],
+            rtol=1e-11,
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            reduced.normalization_scales.numpy(),
+            ref_stats[:, :, 1],
+            rtol=1e-11,
+            atol=1e-12,
+        )
         assert reduced.quotes is not None
         assert torch.isfinite(reduced.quotes).all()
 
         # Reusable preallocated out buffer path produces identical result
-        buf = torch.empty((len(cell.local_indices), cell.draw.window, len(store.columns)), dtype=torch.float32)
+        buf = torch.empty(
+            (len(cell.local_indices), cell.draw.window, len(store.columns)),
+            dtype=torch.float32,
+        )
         reduced_buf, _ = read_and_reduce_cell(store, cell, reducer, out=buf)
-        np.testing.assert_allclose(reduced_buf.views.numpy(), reduced.views.numpy(), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            reduced_buf.views.numpy(), reduced.views.numpy(), rtol=1e-12, atol=1e-12
+        )
 
     # Load-bearing NaN quote semantics: unquoted and crossed (ask < bid, bid <= 0) stay NaN!
     rng = np.random.default_rng(7)
-    win = np.stack([market1t_features(rng, 20, 50.0 + i) for i in range(4)], axis=0)  # (4, 20, 9)
+    win = np.stack(
+        [market1t_features(rng, 20, 50.0 + i) for i in range(4)], axis=0
+    )  # (4, 20, 9)
     bid_col = MARKET_SCHEMA.role_index("bid_price")
     ask_col = MARKET_SCHEMA.role_index("ask_price")
     # Stock 0: unquoted NaN at final decision bar
@@ -529,7 +570,9 @@ def test_financial_view_reducer_parity_and_nan_quote_semantics(tmp_path):
     win[2, -2:, bid_col] = 0.0
     win[2, -2:, ask_col] = 53.0
 
-    reduced_nan = reducer.reduce(win, factor=2, prior_vwap=np.full(4, 50.0), channel_first=False)
+    reduced_nan = reducer.reduce(
+        win, factor=2, prior_vwap=np.full(4, 50.0), channel_first=False
+    )
     quotes = reduced_nan.quotes.numpy()
     assert np.isnan(quotes[0, 0]) and np.isnan(quotes[0, 1])
     assert np.isnan(quotes[1, 0]) and np.isnan(quotes[1, 1])
@@ -541,7 +584,9 @@ def test_financial_view_reducer_parity_and_nan_quote_semantics(tmp_path):
     assert np.isnan(v[1, bid_col, -1]) and np.isnan(v[1, ask_col, -1])
     assert np.isnan(v[2, bid_col, -1]) and np.isnan(v[2, ask_col, -1])
     # Earlier finite bars still standardized cleanly using finite float64 stats.
-    assert np.isfinite(v[0, bid_col, 0]) and np.isfinite(reduced_nan.normalization_means.numpy()[0, 0])
+    assert np.isfinite(v[0, bid_col, 0]) and np.isfinite(
+        reduced_nan.normalization_means.numpy()[0, 0]
+    )
 
 
 # ── 5. Alpaca Monthly Float32 Parquet + Projection + evaluation_inputs ───────
@@ -551,14 +596,22 @@ def test_alpaca_monthly_parquet_projection_and_evaluation_inputs_parity(tmp_path
     from stable_finance.dataset.datasets.alpaca.download import AlpacaClient
     from stable_finance.dataset.datasets.alpaca.spec import session_epochs
 
-    csv_text = (
-        "date,tickers\n"
-        '2024-02-20,"AAA,BBB,OLD-199702"\n'
-        '2024-03-11,"AAA,CCC"\n'
-    )
+    csv_text = 'date,tickers\n2024-02-20,"AAA,BBB,OLD-199702"\n2024-03-11,"AAA,CCC"\n'
     sessions = [
-        {"date": "2024-03-07", "open": "09:30", "close": "16:00", "session_open": "0400", "session_close": "2000"},
-        {"date": "2024-03-11", "open": "09:30", "close": "13:00", "session_open": "0400", "session_close": "1700"},
+        {
+            "date": "2024-03-07",
+            "open": "09:30",
+            "close": "16:00",
+            "session_open": "0400",
+            "session_close": "2000",
+        },
+        {
+            "date": "2024-03-11",
+            "open": "09:30",
+            "close": "13:00",
+            "session_open": "0400",
+            "session_close": "1700",
+        },
     ]
 
     class _FakeClient(AlpacaClient):
@@ -572,12 +625,18 @@ def test_alpaca_monthly_parquet_projection_and_evaluation_inputs_parity(tmp_path
             date = params["start"][:10]
             open_, _ = session_epochs(date, "09:30", "09:30")
             stamps = [open_ + 60 * k for k in range(390)]
-            names = [t for t in params["symbols"].split(",") if t != "OLD" or params.get("asof") is None]
+            names = [
+                t
+                for t in params["symbols"].split(",")
+                if t != "OLD" or params.get("asof") is None
+            ]
             bars = {}
             for t in names:
                 bars[t] = [
                     {
-                        "t": dt.datetime.fromtimestamp(s, dt.UTC).isoformat().replace("+00:00", "Z"),
+                        "t": dt.datetime.fromtimestamp(s, dt.UTC)
+                        .isoformat()
+                        .replace("+00:00", "Z"),
                         "o": 100.0 + (s - open_) / 6000.0,
                         "h": 100.05 + (s - open_) / 6000.0,
                         "l": 99.95 + (s - open_) / 6000.0,
@@ -622,10 +681,16 @@ def test_alpaca_monthly_parquet_projection_and_evaluation_inputs_parity(tmp_path
     assert "tickers" in frame_ids
 
     decisions = decision_times("2024-03", tmp_path, 300, stop_before_close_seconds=900)
-    r_str, m_str = evaluation_inputs(frame_str, ALPACA_SCHEMA, decisions, [300, 900], spread_lookback=1800)
-    r_ids, m_ids = evaluation_inputs(frame_ids, ALPACA_SCHEMA, decisions, [300, 900], spread_lookback=1800)
+    r_str, m_str = evaluation_inputs(
+        frame_str, ALPACA_SCHEMA, decisions, [300, 900], spread_lookback=1800
+    )
+    r_ids, m_ids = evaluation_inputs(
+        frame_ids, ALPACA_SCHEMA, decisions, [300, 900], spread_lookback=1800
+    )
     np.testing.assert_allclose(r_ids.values, r_str.values, rtol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(m_ids.get("vwap"), m_str.get("vwap"), rtol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        m_ids.get("vwap"), m_str.get("vwap"), rtol=1e-12, equal_nan=True
+    )
 
     # Also test PyArrow DictionaryArray directly in evaluation_inputs and unsorted frame parity
     pa_tbl = pq.read_table(pq_path)
@@ -651,12 +716,14 @@ def test_alpaca_monthly_parquet_projection_and_evaluation_inputs_parity(tmp_path
 def test_wrds_cost_table_lookup_pickle_and_vectorized_decision_dates(tmp_path):
     import pandas as pd
 
-    extract = pd.DataFrame({
-        "date": ["2024-03-01"] * 4 + ["2024-03-04"],
-        "ticker": ["BBB", "AAA", "CCC", "DDD", "EEE"],
-        "quoted_pct": np.array([0.0010, 0.0020, 0.0030, 0.60, 0.0040], np.float32),
-        "eff_pct_dw": np.array([0.0035, 0.0010, np.nan, 0.30, 0.0020], np.float32),
-    })
+    extract = pd.DataFrame(
+        {
+            "date": ["2024-03-01"] * 4 + ["2024-03-04"],
+            "ticker": ["BBB", "AAA", "CCC", "DDD", "EEE"],
+            "quoted_pct": np.array([0.0010, 0.0020, 0.0030, 0.60, 0.0040], np.float32),
+            "eff_pct_dw": np.array([0.0035, 0.0010, np.nan, 0.30, 0.0020], np.float32),
+        }
+    )
     (tmp_path / "x").mkdir()
     extract.to_parquet(tmp_path / "x" / "spreads_2024.parquet")
     build_year(2024, tmp_path / "x", tmp_path / "t")
@@ -671,19 +738,24 @@ def test_wrds_cost_table_lookup_pickle_and_vectorized_decision_dates(tmp_path):
     np.testing.assert_allclose(grid_restored, grid_orig, equal_nan=True)
 
     # Vectorized decision_dates across DST spring-forward, fall-back, and UTC midnight boundary
-    stamps = np.array([
-        int(dt.datetime(2024, 3, 1, 23, 59, tzinfo=EASTERN_TIME).timestamp()),
-        int(dt.datetime(2024, 3, 2, 0, 1, tzinfo=EASTERN_TIME).timestamp()),
-        int(dt.datetime(2024, 3, 10, 1, 30, tzinfo=EASTERN_TIME).timestamp()),
-        int(dt.datetime(2024, 3, 10, 3, 30, tzinfo=EASTERN_TIME).timestamp()),
-        int(dt.datetime(2024, 11, 3, 0, 30, tzinfo=EASTERN_TIME).timestamp()),
-        int(dt.datetime(2024, 11, 3, 23, 30, tzinfo=EASTERN_TIME).timestamp()),
-    ], dtype=np.int64)
+    stamps = np.array(
+        [
+            int(dt.datetime(2024, 3, 1, 23, 59, tzinfo=EASTERN_TIME).timestamp()),
+            int(dt.datetime(2024, 3, 2, 0, 1, tzinfo=EASTERN_TIME).timestamp()),
+            int(dt.datetime(2024, 3, 10, 1, 30, tzinfo=EASTERN_TIME).timestamp()),
+            int(dt.datetime(2024, 3, 10, 3, 30, tzinfo=EASTERN_TIME).timestamp()),
+            int(dt.datetime(2024, 11, 3, 0, 30, tzinfo=EASTERN_TIME).timestamp()),
+            int(dt.datetime(2024, 11, 3, 23, 30, tzinfo=EASTERN_TIME).timestamp()),
+        ],
+        dtype=np.int64,
+    )
     got = decision_dates(stamps)
-    expect = np.array([
-        dt.datetime.fromtimestamp(int(s), EASTERN_TIME).strftime("%Y-%m-%d")
-        for s in stamps
-    ])
+    expect = np.array(
+        [
+            dt.datetime.fromtimestamp(int(s), EASTERN_TIME).strftime("%Y-%m-%d")
+            for s in stamps
+        ]
+    )
     np.testing.assert_array_equal(got, expect)
 
 
@@ -696,10 +768,14 @@ def test_industry_lookup_map_shared_and_duplicate_rejection(tmp_path):
         ff49=[12.0, 7.0, 30.0],
         overwrite=True,
     )
-    codes = industry_codes(lookup_dir, ["2023-01-15", "2023-02-01", "2023-03-01"], ["AAA", "BBB", "ZZZ"])
+    codes = industry_codes(
+        lookup_dir, ["2023-01-15", "2023-02-01", "2023-03-01"], ["AAA", "BBB", "ZZZ"]
+    )
     np.testing.assert_array_equal(
         codes,
-        np.array([[12.0, 7.0, np.nan], [30.0, np.nan, np.nan], [np.nan, np.nan, np.nan]]),
+        np.array(
+            [[12.0, 7.0, np.nan], [30.0, np.nan, np.nan], [np.nan, np.nan, np.nan]]
+        ),
     )
     with pytest.raises(ValueError):
         IndustryLookup.write(
@@ -728,6 +804,33 @@ def test_quote_tape_lookup_asof_pickle_and_event_backtest_parity(tmp_path):
     np.testing.assert_array_equal(a, [np.nan, 101.0, 101.0, 111.0])
     b_miss, a_miss = qt_restored.asof("UNKNOWN", np.array([t0]))
     assert np.isnan(b_miss[0]) and np.isnan(a_miss[0])
+
+    # Parity with generic multi-group LookupTable.lookup_asof on identical queries.
+    for ticker in ("A", "B", "UNKNOWN"):
+        qs = np.array([t0 - 1, t0, t0 + 50, t0 + 105, t0 + 200], dtype=np.int64)
+        ref = qt_restored.table.lookup_asof(
+            np.full(
+                len(qs), qt_restored.vocab.encode(ticker, missing=-1), dtype=np.int64
+            ),
+            qs,
+            fill_value=np.nan,
+        )
+        b, a = qt_restored.asof(ticker, qs)
+        np.testing.assert_array_equal(b, ref[..., 0], err_msg=ticker)
+        np.testing.assert_array_equal(a, ref[..., 1], err_msg=ticker)
+
+    b_empty, a_empty = qt_restored.asof("A", np.array([], dtype=np.int64))
+    assert len(b_empty) == len(a_empty) == 0
+    # Unsorted query timestamps must match per-key as-of semantics.
+    unsorted = np.array([t0 + 100, t0 - 1, t0 + 5, t0], dtype=np.int64)
+    b_u, a_u = qt_restored.asof("A", unsorted)
+    ref_u = qt_restored.table.lookup_asof(
+        np.full(len(unsorted), qt_restored.vocab.encode("A"), dtype=np.int64),
+        unsorted,
+        fill_value=np.nan,
+    )
+    np.testing.assert_array_equal(b_u, ref_u[..., 0])
+    np.testing.assert_array_equal(a_u, ref_u[..., 1])
 
     trades = Trades(["A"], [t0], [t0 + 100], [0.01])
     cfg = DEFAULT_BACKTEST.replace(cost_model="cross", efq=0.5)

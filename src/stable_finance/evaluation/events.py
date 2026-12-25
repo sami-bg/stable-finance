@@ -68,7 +68,9 @@ class Trades:
         if self.exit_price is not None:
             price = np.asarray(self.exit_price, dtype=np.float64)
             if price.shape != (n,) or (np.isfinite(price) & (price <= 0)).any():
-                raise ValueError("exit_price must be one positive price (or NaN) per trade")
+                raise ValueError(
+                    "exit_price must be one positive price (or NaN) per trade"
+                )
         efq = None if self.efq is None else _efq_array(self.efq)
         if efq is not None and efq.shape != (n,):
             raise ValueError("efq must be one value per trade")
@@ -91,8 +93,8 @@ class EventLedger:
     """Per trade, in the order given: where it filled and what it earned, as returns on equity."""
 
     slot: NDArray[np.int64]
-    entry_fill_time: NDArray[np.int64]     # -1 where the entry never filled
-    exit_fill_time: NDArray[np.int64]      # -1 where the exit never filled (still open)
+    entry_fill_time: NDArray[np.int64]  # -1 where the entry never filled
+    exit_fill_time: NDArray[np.int64]  # -1 where the exit never filled (still open)
     entry_price: NDArray[np.float64]
     exit_price: NDArray[np.float64]
     gross: NDArray[np.float64]
@@ -145,13 +147,19 @@ class QuoteTape:
         ask_arr = np.asarray(frame[ask], dtype=np.float64)
 
         unique_names = sorted(set(names.tolist()))
-        vocab = Vocab.write(out / "tickers.vocab.json", unique_names, overwrite=overwrite)
+        vocab = Vocab.write(
+            out / "tickers.vocab.json", unique_names, overwrite=overwrite
+        )
         group_ids = (
             vocab.encode(names).astype(np.int32)
             if len(names)
             else np.empty(0, dtype=np.int32)
         )
-        values = np.column_stack([bid_arr, ask_arr]) if len(stamps) else np.empty((0, 2), dtype=np.float64)
+        values = (
+            np.column_stack([bid_arr, ask_arr])
+            if len(stamps)
+            else np.empty((0, 2), dtype=np.float64)
+        )
         table = LookupTable.write(
             out / "table",
             group_ids,
@@ -173,7 +181,9 @@ class QuoteTape:
     def __reduce__(self):
         return (QuoteTape.open, (str(self.root),))
 
-    def asof(self, name: str, times: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    def asof(
+        self, name: str, times: ArrayLike
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Return ``(bid, ask)`` as of each timestamp in ``times`` for ``name``."""
         t = np.asarray(times, dtype=np.int64)
         if not len(t):
@@ -182,14 +192,34 @@ class QuoteTape:
         if gid < 0:
             nan = np.full(t.shape, np.nan, dtype=np.float64)
             return nan, nan.copy()
-        res = self.table.lookup_asof(np.int32(gid), t, fill_value=np.nan)
-        return np.asarray(res[..., 0], dtype=np.float64), np.asarray(res[..., 1], dtype=np.float64)
+
+        table = self.table
+        g_pos = int(np.searchsorted(table.groups, gid))
+        if g_pos >= table.num_groups or int(table.groups[g_pos]) != gid:
+            nan = np.full(t.shape, np.nan, dtype=np.float64)
+            return nan, nan.copy()
+
+        lo = int(table._starts[g_pos])
+        hi = int(table._stops[g_pos])
+        if lo >= hi:
+            nan = np.full(t.shape, np.nan, dtype=np.float64)
+            return nan, nan.copy()
+
+        keys = table._keys[lo:hi]
+        rel = np.searchsorted(keys, t, side="right") - 1
+        out = np.full((len(t), 2), np.nan, dtype=np.float64)
+        hit = rel >= 0
+        if hit.any():
+            out[hit] = table._values[lo + rel[hit]]
+        return out[:, 0], out[:, 1]
 
 
 class _Tape:
     """Quotes by asset backed by ``LookupTable`` + ``Vocab`` as-of lookup."""
 
-    def __init__(self, frame: Mapping | QuoteTape, time: str, asset: str, bid: str, ask: str):
+    def __init__(
+        self, frame: Mapping | QuoteTape, time: str, asset: str, bid: str, ask: str
+    ):
         self._tmpdir: str | None = None
         if isinstance(frame, QuoteTape):
             self._tape = frame
@@ -303,14 +333,18 @@ def event_inputs(
             mid = np.where(_quoted(qb, qa), (qb + qa) / 2, np.nan)
             good = np.flatnonzero(np.isfinite(mid))
             if len(good):
-                last = np.maximum.accumulate(np.where(np.isfinite(mid), np.arange(len(mid)), -1))
+                last = np.maximum.accumulate(
+                    np.where(np.isfinite(mid), np.arange(len(mid)), -1)
+                )
                 mid = np.where(last >= 0, mid[np.maximum(last, 0)], np.nan)
             with np.errstate(invalid="ignore", divide="ignore"):
                 realized[js[:-1], s] = mid[1:] / mid[:-1] - 1
             weights[a[i] : b[i], s] = trades.size[i]
             if efq is not None:
                 efq[js, s] = trades.efq[i]
-        horizon = np.array([TO_CLOSE if auction.all() else int(np.median(trades.exit - trades.entry))])
+        horizon = np.array(
+            [TO_CLOSE if auction.all() else int(np.median(trades.exit - trades.entry))]
+        )
         assets = np.array([f"slot{k}" for k in range(n_a)])
         return (
             PortfolioWeights(weights[:, :, None], decisions, assets, horizon),
@@ -340,7 +374,9 @@ def event_backtest(
 ) -> EventResult:
     """Trade ``trades`` against ``tape`` under ``config``."""
     if config.cost_model not in ("mid", "cross"):
-        raise ValueError("event_backtest prices fills at the mid or the touch: cost_model 'mid' or 'cross'")
+        raise ValueError(
+            "event_backtest prices fills at the mid or the touch: cost_model 'mid' or 'cross'"
+        )
     config = config.replace(holding="drift", rebalance="every_decision")
     weights, realized, market, slot, a, b, efq = event_inputs(
         trades,
@@ -369,7 +405,11 @@ def event_backtest(
         drift=realized.values,
     )
     held = positions_from_fills(fills, drift=realized.values).values[:, :, 0]
-    q, price, mid = fills.quantity[:, :, 0], fills.price[:, :, 0], fills.mid_price[:, :, 0]
+    q, price, mid = (
+        fills.quantity[:, :, 0],
+        fills.price[:, :, 0],
+        fills.mid_price[:, :, 0],
+    )
     with np.errstate(invalid="ignore", divide="ignore"):
         slip = np.where(q != 0, (price - mid) / mid, 0.0)
     fee = (
@@ -381,17 +421,27 @@ def event_backtest(
         if config.fees
         else None
     )
-    pnl = np.where(np.isfinite(realized.values[:, :, 0]), held * realized.values[:, :, 0], 0.0)
+    pnl = np.where(
+        np.isfinite(realized.values[:, :, 0]), held * realized.values[:, :, 0], 0.0
+    )
     n = len(trades)
-    out = {k: np.full(n, np.nan) for k in ("entry_price", "exit_price", "gross", "cost")}
+    out = {
+        k: np.full(n, np.nan) for k in ("entry_price", "exit_price", "gross", "cost")
+    }
     t_in, t_out = np.full(n, -1, np.int64), np.full(n, -1, np.int64)
     for i in range(n):
         s, js = slot[i], np.arange(a[i], b[i] + 1)
         traded = js[q[js, s] != 0]
         if len(traded):
-            t_in[i], out["entry_price"][i] = weights.decisions[traded[0]], price[traded[0], s]
+            t_in[i], out["entry_price"][i] = (
+                weights.decisions[traded[0]],
+                price[traded[0], s],
+            )
         if len(traded) > 1:
-            t_out[i], out["exit_price"][i] = weights.decisions[traded[-1]], price[traded[-1], s]
+            t_out[i], out["exit_price"][i] = (
+                weights.decisions[traded[-1]],
+                price[traded[-1], s],
+            )
         out["gross"][i] = pnl[js, s].sum()
         out["cost"][i] = (q[js, s] * slip[js, s]).sum()
         if fee is not None:

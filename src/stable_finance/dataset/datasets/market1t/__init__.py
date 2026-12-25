@@ -17,11 +17,6 @@ from stable_finance.dataset.datasets.market1t.daystore import (
     compute_day_sidecars,
     industry_codes,
 )
-from stable_finance.dataset.datasets.market1t.reducer import (
-    FinancialViewReducer,
-    ReducedCell,
-    read_and_reduce_cell,
-)
 from stable_finance.dataset.datasets.market1t.sampler import (
     CounterRng,
     CrossSectionalCellSampler,
@@ -38,6 +33,27 @@ from stable_finance.dataset.datasets.market1t.spec import (
     timeline_bounds_est,
 )
 from stable_finance.dataset.datasets.market1t.store import Market1TStore
+
+_LAZY_REDUCER_EXPORTS = frozenset(
+    {
+        "FinancialViewReducer",
+        "ReducedCell",
+        "read_and_reduce_cell",
+    }
+)
+
+
+def __getattr__(name: str):
+    if name in _LAZY_REDUCER_EXPORTS:
+        from stable_finance.dataset.datasets.market1t import reducer as _reducer
+
+        return getattr(_reducer, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "EASTERN_TIME",
