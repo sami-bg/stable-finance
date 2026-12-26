@@ -7,6 +7,7 @@ One processing pipeline, one module per step:
 ``mosaic``    the MDS mosaic: reader, densify (sparse to dense), reshard
 ``views``     sessions to model inputs: grid rebuild, views, panels, cells
 ``daystore``  the day-major store, its labels, and evaluation inputs read from it
+``industry``  the monthly industry map, as a shared lookup table
 ``tables``    monthly cross-section tables of the targets
 
 Labels are defined by the generic :class:`~stable_finance.dataset.objective.Objective`
@@ -14,6 +15,10 @@ and computed by :mod:`stable_finance.dataset.outcomes`; everything else here
 is Market-1T's own.
 """
 
+from stable_finance.dataset.datasets.market1t.industry import (
+    IndustryLookup,
+    industry_codes,
+)
 from stable_finance.dataset.datasets.market1t.spec import (
     EASTERN_TIME,
     MARKET_SCHEMA,
@@ -27,8 +32,10 @@ from stable_finance.dataset.datasets.market1t.spec import (
 __all__ = [
     "EASTERN_TIME",
     "MARKET_SCHEMA",
+    "IndustryLookup",
     "Market1TCalendar",
     "MarketSchedule",
+    "industry_codes",
     "market1t_timeline",
     "standard_open_est",
     "timeline_bounds_est",

@@ -56,7 +56,8 @@ src/stable_finance/
     universe.py            which names the data can price at all: quoted, and
                            present often enough to estimate
     datasets/market1t/     Market-1T's one pipeline, a module per step:
-                           spec, ingest, mosaic, views, daystore, tables
+                           spec, ingest, mosaic, views, daystore,
+                           industry, tables
     datasets/alpaca/       S&P 500 OHLCV bars from Alpaca, a month at a time:
                            spec (schema, membership, reader), download, audit
     datasets/wrds_costs/   what each US stock-day cost to trade (spreads in bp
@@ -197,6 +198,11 @@ report = sf.run_backtest(forecast, realized, market=market, efq=efq)          # 
 report = sf.run_backtest(forecast, realized, market=with_stock_day_cost(market, table),
                          config=sf.DEFAULT_BACKTEST.replace(cost_model="cross"))  # bars
 ```
+
+`CostTable` compiles the years it reads into a node-shared memory-mapped lookup
+table (via `LookupTable.shared`, or under `cache_dir=`), keyed by the rules and
+the files it was built from, so worker processes parse Parquet once and share
+one copy without stale reads.
 
 A name the table does not list that day has no bp cost and is not traded
 there. The table was built for US-incorporated common stock (CRSP), so REITs
@@ -922,6 +928,10 @@ result = event_backtest(trades, tape,                  # tape: ticker, timestamp
 result.report.sharpe_net                               # daily, from the harness
 result.ledger.gross, result.ledger.cost                # per trade
 ```
+
+A tape read many times can be sorted once onto disk with
+`QuoteTape.write(directory, tape)` and passed in place of the table; it is
+memory-mapped and pickles by path.
 
 Decisions are every entry and exit; each trade gets its own column, reused
 only once its trade has closed, so two trades on one name at once are two

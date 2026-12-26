@@ -117,6 +117,8 @@ from stable_finance.dataset.anchors import (
     DEFAULT_TARGET_HORIZONS,
     AnchorSpec,
 )
+from stable_finance.dataset.characteristics import months_since_1926, trailing_from_days
+from stable_finance.dataset.datasets.market1t.industry import industry_codes
 from stable_finance.dataset.datasets.market1t.spec import (
     MarketSchedule,
     Month,
@@ -126,6 +128,7 @@ from stable_finance.dataset.datasets.market1t.spec import (
     resolve_root,
     standard_open_est,
 )
+from stable_finance.dataset.market import MarketData
 from stable_finance.dataset.objective import Objective, cross_section_transforms
 from stable_finance.dataset.outcomes import (
     ANCHOR_TARGET_TYPES,
@@ -133,10 +136,7 @@ from stable_finance.dataset.outcomes import (
     supported_targets,
 )
 from stable_finance.dataset.schema import FeatureSchema, default_schema
-from stable_finance.dataset.characteristics import months_since_1926, trailing_from_days
-from stable_finance.dataset.market import MarketData
 from stable_finance.evaluation.returns.contract import ForwardReturns
-
 
 # ── daystore ─────────────────────────────────────────────────────────────────
 
@@ -1252,42 +1252,6 @@ def _closes_and_dollars(record: DayRecord) -> tuple[np.ndarray, np.ndarray]:
         )
         dollars = np.nan_to_num(volume * paid, nan=0.0).sum(axis=1)
     return closes, dollars
-
-
-def industry_codes(
-    industry_map: str | Path, dates: ArrayLike, assets: ArrayLike
-) -> NDArray[np.float64]:
-    """``(len(dates), len(assets))`` industry code of each name in each date's month.
-
-    ``industry_map`` is the parquet ``ingest.build_industry_map`` writes: one
-    row per (``month`` YYYY-MM, ``ticker``) with its Fama-French 49 code
-    ``ff49``. Each date reads its month's code, as a float; a name the map
-    does not list that month, or lists with a null code, is NaN.
-    """
-    import pandas as pd
-
-    months = np.asarray([str(d)[:7] for d in np.asarray(dates).tolist()])
-    assets = np.asarray(assets).astype(str)
-    wanted = sorted(set(months.tolist()))
-    table = pd.read_parquet(
-        industry_map,
-        columns=["month", "ticker", "ff49"],
-        filters=[("month", "in", wanted)],
-    )
-    month_of = {m: i for i, m in enumerate(wanted)}
-    asset_of = {a: i for i, a in enumerate(assets.tolist())}
-    rows = table["month"].astype(str).map(month_of)
-    cols = table["ticker"].astype(str).map(asset_of)
-    keep = (rows.notna() & cols.notna()).to_numpy()
-    if table.loc[keep, ["month", "ticker"]].duplicated().any():
-        raise ValueError(
-            f"{industry_map}: a ticker has two industry codes in one month"
-        )
-    by_month = np.full((len(wanted), len(assets)), np.nan)
-    by_month[
-        rows[keep].to_numpy(dtype=np.int64), cols[keep].to_numpy(dtype=np.int64)
-    ] = table["ff49"][keep].to_numpy(dtype=np.float64, na_value=np.nan)
-    return by_month[[month_of[m] for m in months.tolist()]]
 
 
 def market_from_days(
