@@ -21,6 +21,7 @@ from stable_finance.dataset.datasets.alpaca.spec import (
     ALPACA_HUB,
     ALPACA_SCHEMA,
     BAR_COLUMNS,
+    PARQUET_FILE,
     TIMEFRAMES,
     decision_times,
     default_root,
@@ -28,12 +29,14 @@ from stable_finance.dataset.datasets.alpaca.spec import (
     members_on,
     month_members,
     parse_constituents,
+    write_bars_parquet,
 )
 
 __all__ = [
     "ALPACA_HUB",
     "ALPACA_SCHEMA",
     "BAR_COLUMNS",
+    "PARQUET_FILE",
     "TIMEFRAMES",
     "decision_times",
     "default_root",
@@ -41,4 +44,5 @@ __all__ = [
     "members_on",
     "month_members",
     "parse_constituents",
+    "write_bars_parquet",
 ]

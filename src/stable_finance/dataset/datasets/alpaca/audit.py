@@ -17,9 +17,10 @@ so a name flagged on a handful of days is reported, not repaired.
 
 REPAIR. Names flagged on at least ``--min-days`` days (default 5) are
 re-requested for exactly the flagged days, and their rows are replaced in
-each day file; ``month.json`` row and name counts are updated. Run the check
-again afterwards: a repaired name should be gone from the report, and what is
-left should be real corporate actions (spin-offs are not split adjustments).
+``bars.parquet`` atomically per month; ``month.json`` row and name counts are
+updated. Run the check again afterwards: a repaired name should be gone from
+the report, and what is left should be real corporate actions (spin-offs are
+not split adjustments).
 """
 
 from __future__ import annotations
@@ -32,14 +33,24 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from stable_finance.dataset.datasets.alpaca.download import (
     AlpacaClient,
     _rfc3339,
-    _write_atomic,
+    _write_json_atomic,
     day_arrays,
 )
-from stable_finance.dataset.datasets.alpaca.spec import BAR_COLUMNS, session_epochs
+from stable_finance.dataset.datasets.alpaca.spec import (
+    EASTERN_TIME,
+    PARQUET_FILE,
+    arrays_to_table,
+    load_month,
+    session_epochs,
+    write_bars_parquet,
+)
+from stable_finance.evaluation.inputs import calendar_dates
 
 AUDIT_FILE = "audit.json"
 
@@ -87,23 +98,24 @@ def audit(
             ).items():
                 for r in rows:
                     daily[(t, r["t"][:10])] = r["c"]
-        for day in meta["days"]:
-            with np.load(meta_path.parent / day["file"], allow_pickle=False) as z:
-                names, ticker, close = z["tickers"], z["ticker"], z["close"]
-            if not len(ticker):
-                continue
-            # Rows are grouped by ticker; the last row of each group is its last bar.
-            ends = np.r_[np.flatnonzero(np.diff(ticker)), len(ticker) - 1]
+        frame = load_month(meta["month"], root, columns=("close",))
+        stamps = frame["timestamp"]
+        if len(stamps):
+            ticker = frame["ticker"]
+            close = frame["close"]
+            dates = calendar_dates(stamps, EASTERN_TIME)
+            # Rows are sorted by (ticker, timestamp), so (ticker, date) runs are contiguous.
+            same = (ticker[1:] == ticker[:-1]) & (dates[1:] == dates[:-1])
+            ends = np.r_[np.flatnonzero(~same), len(ticker) - 1]
             for e in ends:
-                ref = daily.get((names[ticker[e]], day["date"]))
+                name, date = str(ticker[e]), str(dates[e])
+                ref = daily.get((name, date))
                 if ref is None:
                     continue
                 checked += 1
-                ratio = close[e] / ref
+                ratio = float(close[e]) / ref
                 if abs(np.log(ratio)) > np.log1p(tolerance):
-                    bad.setdefault(str(names[ticker[e]]), []).append(
-                        (day["date"], round(float(ratio), 4))
-                    )
+                    bad.setdefault(name, []).append((date, round(ratio, 4)))
         log(f"{meta['month']}: {len(bad)} names flagged so far")
     (root / AUDIT_FILE).write_text(
         json.dumps({"checked": checked, "tolerance": tolerance, "bad": bad}, indent=0)
@@ -120,54 +132,73 @@ def repair(
     *,
     log: Callable[..., None] = print,
 ) -> int:
-    """Re-fetch ``tickers`` on the days ``bad`` flags them and splice them in; returns days."""
+    """Re-fetch ``tickers`` on the days ``bad`` flags them and patch ``bars.parquet``."""
     root = Path(root)
-    by_day: dict[str, list[str]] = {}
+    by_month: dict[str, dict[str, list[str]]] = {}
     for t in tickers:
         for date, _ in bad.get(t, []):
-            by_day.setdefault(date, []).append(t)
-    for date, names in sorted(by_day.items()):
-        mdir = root / date[:4] / date[5:7]
+            by_month.setdefault(date[:7], {}).setdefault(date, []).append(t)
+
+    repaired_days = 0
+    for month, by_day in sorted(by_month.items()):
+        mdir = root / month[:4] / month[5:7]
         meta_path = mdir / "month.json"
+        parquet_path = mdir / PARQUET_FILE
         meta = json.loads(meta_path.read_text())
-        entry = next(d for d in meta["days"] if d["date"] == date)
-        regular = session_epochs(date, entry["open"], entry["close"])
-        window = regular
-        if meta.get("extended_hours") and entry.get("session_open"):
-            window = session_epochs(date, entry["session_open"], entry["session_close"])
-        fresh = {}
-        for t in names:
-            fresh.update(
-                client.bars(
-                    [t],
-                    start=_rfc3339(window[0]),
-                    end=_rfc3339(window[1] - 1),
-                    timeframe=meta["timeframe"],
-                    feed=meta["feed"],
-                    adjustment=meta["adjustment"],
-                    asof=meta["asof"].get(t, date),
+        existing = pq.read_table(parquet_path)
+
+        fresh_tables: list[pa.Table] = []
+        day_entries = {d["date"]: d for d in meta["days"]}
+        for date, names in sorted(by_day.items()):
+            entry = day_entries[date]
+            regular = session_epochs(date, entry["open"], entry["close"])
+            window = regular
+            if meta.get("extended_hours") and entry.get("session_open"):
+                window = session_epochs(
+                    date, entry["session_open"], entry["session_close"]
                 )
+            fresh = {}
+            for t in names:
+                fresh.update(
+                    client.bars(
+                        [t],
+                        start=_rfc3339(window[0]),
+                        end=_rfc3339(window[1] - 1),
+                        timeframe=meta["timeframe"],
+                        feed=meta["feed"],
+                        adjustment=meta["adjustment"],
+                        asof=meta["asof"].get(t, date),
+                    )
+                )
+            new = day_arrays(
+                fresh, session=window, close=regular[1], timeframe=meta["timeframe"]
             )
-        new = day_arrays(
-            fresh, session=window, close=regular[1], timeframe=meta["timeframe"]
+            fresh_tables.append(arrays_to_table(new))
+            log(f"{date}: re-fetched {', '.join(names)}")
+
+        stamps = existing.column("timestamp").to_numpy()
+        row_dates = calendar_dates(stamps, EASTERN_TIME)
+        row_tickers = (
+            existing.column("ticker").to_numpy(zero_copy_only=False).astype(str)
         )
-        with np.load(mdir / entry["file"], allow_pickle=False) as z:
-            old = {k: z[k] for k in z.files}
-        old_names = old["tickers"][old["ticker"]]
-        keep = ~np.isin(old_names, names)
-        row_names = np.r_[old_names[keep], new["tickers"][new["ticker"]]]
-        universe = np.unique(row_names)
-        ticker = np.searchsorted(universe, row_names).astype(np.int32)
-        stamp = np.r_[old["timestamp"][keep], new["timestamp"]].astype(np.int64)
-        order = np.lexsort((stamp, ticker))
-        out = {"timestamp": stamp[order], "ticker": ticker[order], "tickers": universe}
-        for c in BAR_COLUMNS:
-            out[c] = np.r_[old[c][keep], new[c]][order]
-        _write_atomic(mdir / entry["file"], out)
-        entry["rows"], entry["names"] = len(stamp), len(universe)
-        meta_path.write_text(json.dumps(meta, indent=1))
-        log(f"{date}: re-fetched {', '.join(names)}")
-    return len(by_day)
+        drop = np.zeros(len(stamps), dtype=bool)
+        for date, names in by_day.items():
+            drop |= (row_dates == date) & np.isin(row_tickers, names)
+        kept = existing.filter(pa.array(~drop))
+
+        write_bars_parquet(parquet_path, [kept, *fresh_tables])
+        updated = pq.read_table(parquet_path, columns=["timestamp", "ticker"])
+        upd_dates = calendar_dates(updated.column("timestamp").to_numpy(), EASTERN_TIME)
+        upd_tickers = (
+            updated.column("ticker").to_numpy(zero_copy_only=False).astype(str)
+        )
+        for date in by_day:
+            on_day = upd_dates == date
+            day_entries[date]["rows"] = int(on_day.sum())
+            day_entries[date]["names"] = len(np.unique(upd_tickers[on_day]))
+        _write_json_atomic(meta_path, meta)
+        repaired_days += len(by_day)
+    return repaired_days
 
 
 def main(argv=None) -> int:

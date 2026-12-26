@@ -27,6 +27,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import shutil
 import sys
 import time
 import urllib.error
@@ -35,14 +36,17 @@ import urllib.request
 from pathlib import Path
 
 import numpy as np
+import pyarrow.parquet as pq
 
 from stable_finance.dataset.datasets.alpaca.spec import (
     ALPACA_KEYS,
     BAR_COLUMNS,
     EASTERN_TIME,
     FIRST_MONTH,
+    PARQUET_FILE,
     SP500_HISTORY_URL,
     Month,
+    arrays_to_table,
     bar_seconds,
     month_members,
     month_path,
@@ -50,6 +54,7 @@ from stable_finance.dataset.datasets.alpaca.spec import (
     parse_constituents,
     session_epochs,
     symbols,
+    write_bars_parquet,
 )
 
 DATA_URL = "https://data.alpaca.markets"
@@ -216,11 +221,13 @@ def day_arrays(
     return out
 
 
-def _write_atomic(path: Path, arrays: dict[str, np.ndarray]) -> None:
-    tmp = path.with_name(path.name + ".partial")
-    with open(tmp, "wb") as f:
-        np.savez_compressed(f, **arrays)
-    os.replace(tmp, path)
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.partial")
+    try:
+        tmp.write_text(json.dumps(payload, indent=1))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def load_snapshots(source: str | None, root: Path) -> list[tuple[str, tuple[str, ...]]]:
@@ -354,16 +361,30 @@ def download_month(
             f"{m}: resolved as of a later date: "
             + ", ".join(f"{t}@{a or 'today'}" for t, a in sorted(asof.items()))
         )
+
+    staging = mdir / ".staging"
+    parquet_path = mdir / PARQUET_FILE
+    existing_days: dict[str, dict] = {}
+    if force:
+        shutil.rmtree(staging, ignore_errors=True)
+    elif meta_path.is_file() and parquet_path.is_file() and not staging.exists():
+        old_meta = json.loads(meta_path.read_text())
+        existing_days = {d["date"]: d for d in old_meta.get("days", [])}
+
     days, complete = [], len(open_days) == len(sessions)
+    tables = [pq.read_table(parquet_path)] if existing_days else []
     for s in open_days:
         date = s["date"]
+        if date in existing_days:
+            days.append(existing_days[date])
+            continue
         regular = session_epochs(date, s["open"], s["close"])
         extended = session_epochs(
             date, s.get("session_open", "0400"), s.get("session_close", "2000")
         )
         window = extended if extended_hours else regular
-        path = mdir / f"{date}.npz"
-        if force or not path.is_file():
+        staged = staging / f"{date}.parquet"
+        if force or not staged.is_file():
             t0 = time.monotonic()
             if bar_seconds(timeframe) is None:
                 start, end = date, date
@@ -388,13 +409,25 @@ def download_month(
             arrays = day_arrays(
                 bars, session=window, close=regular[1], timeframe=timeframe
             )
-            _write_atomic(path, arrays)
+            write_bars_parquet(staged, arrays_to_table(arrays))
             log(
                 f"{date}: {len(arrays['timestamp']):,} bars, {len(arrays['tickers'])}"
                 f"/{len(tickers)} names, {time.monotonic() - t0:.0f}s"
             )
-        with np.load(path, allow_pickle=False) as z:
-            rows, returned = len(z["timestamp"]), len(z["tickers"])
+        day_table = pq.read_table(staged)
+        tables.append(day_table)
+        rows = day_table.num_rows
+        returned = (
+            len(
+                np.unique(
+                    day_table.column("ticker")
+                    .combine_chunks()
+                    .indices.to_numpy(zero_copy_only=False)
+                )
+            )
+            if rows
+            else 0
+        )
         days.append(
             {
                 "date": date,
@@ -402,7 +435,6 @@ def download_month(
                 "close": s["close"],
                 "session_open": s.get("session_open"),
                 "session_close": s.get("session_close"),
-                "file": path.name,
                 "rows": rows,
                 "names": returned,
             }
@@ -417,7 +449,9 @@ def download_month(
         "asof": asof,
         "days": days,
     }
-    meta_path.write_text(json.dumps(meta, indent=1))
+    write_bars_parquet(parquet_path, tables)
+    _write_json_atomic(meta_path, meta)
+    shutil.rmtree(staging, ignore_errors=True)
     log(
         f"{m}: {len(days)} days, {sum(d['rows'] for d in days):,} bars"
         + ("" if complete else " (incomplete: month not over)")
