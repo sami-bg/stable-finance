@@ -6,15 +6,20 @@ import datetime as dt
 import json
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from stable_finance.dataset.datasets.alpaca import (
     ALPACA_SCHEMA,
+    BAR_COLUMNS,
+    PARQUET_FILE,
     decision_times,
     load_month,
     members_on,
     month_members,
     parse_constituents,
+    write_bars_parquet,
 )
 from stable_finance.dataset.datasets.alpaca.audit import audit, repair
 from stable_finance.dataset.datasets.alpaca.download import (
@@ -24,10 +29,11 @@ from stable_finance.dataset.datasets.alpaca.download import (
 )
 from stable_finance.dataset.datasets.alpaca.spec import (
     ALPACA_HUB,
+    EASTERN_TIME,
     default_root,
     session_epochs,
 )
-from stable_finance.evaluation.inputs import evaluation_inputs
+from stable_finance.evaluation.inputs import calendar_dates, evaluation_inputs
 
 CSV = (
     "date,tickers\n"
@@ -191,7 +197,13 @@ def test_a_month_downloads_resumes_and_loads_for_evaluation(tmp_path):
         if "OLD" not in c["symbols"]
     )
 
-    # A finished month is not fetched again; a missing day is, and only it.
+    # Only bars.parquet is kept; no permanent .npz files or .staging/.
+    mdir = tmp_path / "2024/03"
+    assert (mdir / PARQUET_FILE).is_file()
+    assert not list(mdir.glob("*.npz"))
+    assert not (mdir / ".staging").exists()
+
+    # A finished month is not fetched again.
     n = len(client.calls)
     download_month(
         client,
@@ -202,8 +214,17 @@ def test_a_month_downloads_resumes_and_loads_for_evaluation(tmp_path):
         log=lambda *_: None,
     )
     assert len(client.calls) == n
-    (tmp_path / "2024/03/month.json").unlink()
-    (tmp_path / "2024/03/2024-03-11.npz").unlink()
+
+    # An interrupted run (mid-month .staging/ present, no month.json) fetches
+    # only the missing day and cleans up .staging/ on commit.
+    full = pq.read_table(mdir / PARQUET_FILE)
+    row_dates = calendar_dates(full.column("timestamp").to_numpy(), EASTERN_TIME)
+    write_bars_parquet(
+        mdir / ".staging" / "2024-03-07.parquet",
+        full.filter(pa.array(row_dates == "2024-03-07")),
+    )
+    (mdir / "month.json").unlink()
+    (mdir / PARQUET_FILE).unlink()
     download_month(
         client,
         tmp_path,
@@ -213,6 +234,7 @@ def test_a_month_downloads_resumes_and_loads_for_evaluation(tmp_path):
         log=lambda *_: None,
     )
     assert {c["start"][:10] for c in days(client.calls[n:])} == {"2024-03-11"}
+    assert not (mdir / ".staging").exists()
 
     with pytest.raises(ValueError, match="downloaded with"):
         download_month(
@@ -226,9 +248,9 @@ def test_a_month_downloads_resumes_and_loads_for_evaluation(tmp_path):
         )
 
     frame = load_month("2024-03", tmp_path)
-    assert len(frame["timestamp"]) == 4 * 600 and np.all(
-        np.diff(frame["timestamp"]) >= 0
-    )
+    assert len(frame["timestamp"]) == 4 * 600
+    order = np.lexsort((frame["timestamp"], frame["ticker"]))
+    np.testing.assert_array_equal(order, np.arange(4 * 600))
     pit = load_month("2024-03", tmp_path, point_in_time=True)
     assert set(
         pit["ticker"][
@@ -244,7 +266,7 @@ def test_a_month_downloads_resumes_and_loads_for_evaluation(tmp_path):
     )
     assert realized.values.shape == (len(decisions), 4, 2)
     assert np.isfinite(realized.values).mean() > 0.9
-    assert json.loads((tmp_path / "2024/03/month.json").read_text())["complete"]
+    assert json.loads((mdir / "month.json").read_text())["complete"]
 
 
 def test_the_default_root_is_alpaca_dir_else_the_hub(monkeypatch):
@@ -252,6 +274,22 @@ def test_the_default_root_is_alpaca_dir_else_the_hub(monkeypatch):
     assert default_root() == ALPACA_HUB
     monkeypatch.setenv("ALPACA_DIR", "/somewhere")
     assert default_root() == "/somewhere"
+
+
+def _edit_parquet(root, date, change):
+    path = root / "2024/03" / PARQUET_FILE
+    table = pq.read_table(path)
+    row_dates = calendar_dates(table.column("timestamp").to_numpy(), EASTERN_TIME)
+    on_day = row_dates == date
+    tickers = table.column("ticker").to_numpy(zero_copy_only=False).astype(str)
+    cols = {
+        "ticker": table.column("ticker"),
+        "timestamp": table.column("timestamp"),
+        **{c: table.column(c).to_numpy().copy() for c in BAR_COLUMNS},
+    }
+    for name, values in change(cols, on_day, tickers).items():
+        cols[name] = values
+    write_bars_parquet(path, pa.table(cols))
 
 
 def test_audit_flags_a_mis_scaled_name_and_repair_restores_it(tmp_path):
@@ -264,19 +302,144 @@ def test_audit_flags_a_mis_scaled_name_and_repair_restores_it(tmp_path):
         today=dt.date(2024, 4, 1),
         log=lambda *_: None,
     )
-    path = tmp_path / "2024/03/2024-03-07.npz"
-    with np.load(path) as z:
-        day = {k: z[k] for k in z.files}
-    good = day["close"].copy()
-    scaled = day["tickers"][day["ticker"]] == "AAA"
-    for c in ("open", "high", "low", "close", "vwap"):
-        day[c] = np.where(scaled, day[c] * 3, day[c])
-    np.savez(path, **day)
+    good = load_month("2024-03", tmp_path, columns=("close",))["close"].copy()
+    _edit_parquet(
+        tmp_path,
+        "2024-03-07",
+        lambda cols, on_day, tickers: {
+            c: np.where(on_day & (tickers == "AAA"), cols[c] * 3, cols[c])
+            for c in ("open", "high", "low", "close", "vwap")
+        },
+    )
 
     bad = audit(client, tmp_path, log=lambda *_: None)
     assert list(bad) == ["AAA"] and bad["AAA"][0][0] == "2024-03-07"
     assert repair(client, tmp_path, bad, ["AAA"], log=lambda *_: None) == 1
-    with np.load(path) as z:
-        np.testing.assert_allclose(z["close"], good)
+    np.testing.assert_allclose(
+        load_month("2024-03", tmp_path, columns=("close",))["close"], good
+    )
     assert audit(client, tmp_path, log=lambda *_: None) == {}
     assert json.loads((tmp_path / "audit.json").read_text())["bad"] == {}
+
+
+@pytest.fixture
+def store(tmp_path):
+    download_month(
+        FakeClient(),
+        tmp_path,
+        "2024-03",
+        snapshots=parse_constituents(CSV),
+        today=dt.date(2024, 4, 1),
+        log=lambda *_: None,
+    )
+    return tmp_path
+
+
+def _assert_same(left, right):
+    assert left.keys() == right.keys()
+    for name, values in left.items():
+        assert values.dtype == right[name].dtype, name
+        np.testing.assert_array_equal(values, right[name])
+
+
+@pytest.mark.parametrize("point_in_time", [False, True])
+def test_legacy_npz_months_still_load_identically_to_parquet(store, point_in_time):
+    options = {"point_in_time": point_in_time}
+    whole = load_month("2024-03", store, **options)
+    some = load_month(
+        "2024-03", store, columns=("volume", "close", "volume"), **options
+    )
+    assert set(some) == {"timestamp", "ticker", "close", "volume"}
+
+    # Build a read-only legacy .npz-only copy (no bars.parquet) and compare.
+    mdir = store / "2024/03"
+    meta = json.loads((mdir / "month.json").read_text())
+    legacy_root = store / "legacy"
+    legacy_mdir = legacy_root / "2024/03"
+    legacy_mdir.mkdir(parents=True)
+    row_dates = calendar_dates(whole["timestamp"], EASTERN_TIME)
+    full = load_month("2024-03", store)
+    full_dates = calendar_dates(full["timestamp"], EASTERN_TIME)
+    legacy_days = []
+    for day in meta["days"]:
+        on_day = full_dates == day["date"]
+        vocab, ids = np.unique(full["ticker"][on_day], return_inverse=True)
+        fname = f"{day['date']}.npz"
+        np.savez_compressed(
+            legacy_mdir / fname,
+            timestamp=full["timestamp"][on_day],
+            ticker=ids.astype(np.int32),
+            tickers=vocab,
+            **{c: full[c][on_day] for c in BAR_COLUMNS},
+        )
+        legacy_days.append(day | {"file": fname})
+    (legacy_mdir / "month.json").write_text(json.dumps(meta | {"days": legacy_days}))
+    assert len(row_dates) == len(whole["timestamp"])
+
+    _assert_same(load_month("2024-03", legacy_root, **options), whole)
+    with pytest.raises(ValueError, match="unknown Alpaca bar columns"):
+        load_month("2024-03", store, columns=("mid",))
+
+
+def test_arrow_parquet_and_load_month_evaluate_the_same(store):
+    decisions = decision_times("2024-03", store, 300, stop_before_close_seconds=900)
+    table = pq.read_table(store / "2024/03" / PARQUET_FILE)
+    from_numpy = evaluation_inputs(
+        load_month("2024-03", store), ALPACA_SCHEMA, decisions, [300, 900]
+    )
+    from_arrow = evaluation_inputs(
+        {name: table.column(name) for name in table.column_names},
+        ALPACA_SCHEMA,
+        decisions,
+        [300, 900],
+    )
+    assert from_arrow[0].assets.tolist() == from_numpy[0].assets.tolist()
+    np.testing.assert_array_equal(from_arrow[0].values, from_numpy[0].values)
+    np.testing.assert_array_equal(from_arrow[1]["vwap"], from_numpy[1]["vwap"])
+
+
+def test_volume_past_float32_integers_is_kept_exactly(store):
+    exact = 2**24 + 1
+    _edit_parquet(
+        store,
+        "2024-03-07",
+        lambda cols, on_day, _: {
+            c: np.where(on_day, float(exact), cols[c]) for c in ("volume", "n_trades")
+        },
+    )
+    parquet = store / "2024/03" / PARQUET_FILE
+    types = dict(zip(pq.read_schema(parquet).names, pq.read_schema(parquet).types))
+    assert (
+        types["volume"] == types["n_trades"] == "double" and types["close"] == "float"
+    )
+    frame = load_month("2024-03", store)
+    assert frame["volume"].max() == frame["n_trades"].max() == exact
+
+
+def test_repair_patches_parquet_atomically_on_fetch_failure(store):
+    for date in ("2024-03-07", "2024-03-11"):
+        _edit_parquet(
+            store,
+            date,
+            lambda cols, on_day, _: {
+                "close": np.where(on_day, cols["close"] * 3, cols["close"])
+            },
+        )
+    parquet = store / "2024/03" / PARQUET_FILE
+    before_bytes = parquet.read_bytes()
+    bad = {"AAA": [("2024-03-07", 3.0), ("2024-03-11", 3.0)]}
+
+    class Failing(FakeClient):
+        def bars(self, *args, start, **kwargs):
+            if start.startswith("2024-03-11"):
+                raise ConnectionError
+            return super().bars(*args, start=start, **kwargs)
+
+    with pytest.raises(ConnectionError):
+        repair(Failing(), store, bad, ["AAA"], log=lambda *_: None)
+    assert parquet.read_bytes() == before_bytes
+
+    assert repair(FakeClient(), store, bad, ["AAA"], log=lambda *_: None) == 2
+    frame = load_month("2024-03", store, columns=("close",))
+    assert frame["close"][frame["ticker"] == "AAA"].max() < 200
+    assert frame["close"][frame["ticker"] == "CCC"].min() > 200

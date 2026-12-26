@@ -132,10 +132,12 @@ crossed = cross_spread_sharpe(
 
 `sf-alpaca-download` fetches every name in the S&P 500 during a month
 (point-in-time membership, including names added or dropped mid-month) from
-Alpaca's market-data API, one trading day per file under `<root>/YYYY/MM/`.
-Bars are open, high, low, close, volume, VWAP and trade count, stamped at the
-bar's end, regular session only unless `--extended-hours`. A run that stops
-partway resumes at the first missing day.
+Alpaca's market-data API, one `bars.parquet` per month under `<root>/YYYY/MM/`
+(sorted by ticker then timestamp). Bars are open, high, low, close, volume,
+VWAP and trade count, stamped at the bar's end, regular session only unless
+`--extended-hours`. A run that stops partway stages completed days under
+`.staging/` and resumes at the first missing day, removing `.staging/` once
+`bars.parquet` commits. Legacy `.npz`-only months remain readable.
 
 ```bash
 export APCA_API_KEY_ID=... APCA_API_SECRET_KEY=...
@@ -163,6 +165,7 @@ bar-spread estimate:
 from stable_finance.dataset.datasets.alpaca import ALPACA_SCHEMA, decision_times, load_month
 
 frame = load_month("2024-03")                     # or load_month("2024-03", "/data/alpaca")
+                                                  # columns=("close", "volume") reads only those
 decisions = decision_times("2024-03", step_seconds=300, stop_before_close_seconds=900)
 realized, market = sf.evaluation_inputs(frame, ALPACA_SCHEMA, decisions, [300, 900],
                                         spread_lookback=1800)

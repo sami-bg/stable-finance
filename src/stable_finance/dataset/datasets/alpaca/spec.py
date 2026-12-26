@@ -21,11 +21,14 @@ ticker reused by another firm is suffixed there with the month it stopped
 as of the day requested. Each day's snapshot is kept beside the bars, so a
 reader can restrict any day to its own members.
 
-STORE. ``<root>/YYYY/MM/`` holds one ``YYYY-MM-DD.npz`` per trading day and a
-``month.json`` written last, which lists the days, the session hours, the
-members by snapshot date and the download settings. A month without
-``month.json`` is incomplete; downloading it again fetches only the days that
-are missing.
+STORE. ``<root>/YYYY/MM/`` holds one ``bars.parquet`` per month, sorted by
+ticker then timestamp: prices in float32, volume and trade counts in float64,
+which a mega-cap's volume needs to stay exact. ``month.json`` is written last,
+listing the days, session hours, members by snapshot date and download
+settings. Mid-month downloads stage per-day parquet files under a hidden
+``.staging/`` directory that is removed once ``bars.parquet`` commits. Legacy
+months holding only daily ``YYYY-MM-DD.npz`` files remain readable via a
+read-only fallback.
 
 DEFAULT ROOT. Readers take ``root=None`` to mean ``$ALPACA_DIR`` when it is
 set, else :data:`ALPACA_HUB`, the one-minute store on the Hub (private: a
@@ -41,10 +44,12 @@ import io
 import json
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 from numpy.typing import NDArray
 
 from stable_finance.dataset.datasets.market1t.spec import (
@@ -72,6 +77,17 @@ ALPACA_SCHEMA = FeatureSchema.from_roles(
 
 #: Alpaca's bar keys, in :data:`BAR_COLUMNS` order.
 ALPACA_KEYS = ("o", "h", "l", "c", "v", "vw", "n")
+
+#: Each bar column on disk and as loaded. float32 counts are exact only to
+#: 2**24, which a mega-cap's volume passes.
+_DTYPES = {
+    c: np.dtype(np.float64 if c in ("volume", "n_trades") else np.float32)
+    for c in BAR_COLUMNS
+}
+_TICKER = pa.dictionary(pa.int32(), pa.string())
+
+#: A month's bars as one table.
+PARQUET_FILE = "bars.parquet"
 
 #: Timeframes the store accepts, and their length in seconds (``None``: one
 #: session). Each intraday length divides 09:30-16:00 evenly, so no bar
@@ -185,13 +201,131 @@ def read_month_meta(root: str | Path, month: str) -> dict:
     return json.loads(path.read_text())
 
 
+def _read_days(
+    mdir: Path, meta: dict, columns: Sequence[str]
+) -> tuple[dict[str, NDArray], NDArray[np.str_]]:
+    """Read-only fallback for legacy ``YYYY-MM-DD.npz`` months."""
+    parts, names = [], []
+    for day in meta["days"]:
+        with np.load(mdir / day["file"], allow_pickle=False) as z:
+            names.append(z["tickers"][z["ticker"]])
+            parts.append({c: z[c] for c in ("timestamp", *columns)})
+    if not parts:
+        empty = {c: np.empty(0, _DTYPES[c]) for c in columns}
+        ids = {"timestamp": np.empty(0, np.int64), "ticker": np.empty(0, np.int32)}
+        return ids | empty, np.empty(0, str)
+    vocab, ids = np.unique(np.concatenate(names), return_inverse=True)
+    stamps = np.concatenate([p["timestamp"] for p in parts]).astype(np.int64)
+    order = np.lexsort((stamps, ids))
+    frame = {"timestamp": stamps[order], "ticker": ids[order].astype(np.int32)}
+    for c in columns:
+        frame[c] = np.concatenate([p[c] for p in parts])[order].astype(_DTYPES[c])
+    return frame, vocab
+
+
+def _read_parquet(
+    path: Path, columns: Sequence[str]
+) -> tuple[dict[str, NDArray], NDArray[np.str_]]:
+    table = pq.read_table(path, columns=["timestamp", "ticker", *columns])
+    if table.num_rows == 0:
+        empty = {c: np.empty(0, _DTYPES[c]) for c in columns}
+        ids = {"timestamp": np.empty(0, np.int64), "ticker": np.empty(0, np.int32)}
+        return ids | empty, np.empty(0, str)
+    frame = {c: table.column(c).to_numpy() for c in ("timestamp", *columns)}
+    ticker = table.column("ticker").combine_chunks()
+    # Row groups may each carry their own dictionary; ids must sort as names do.
+    vocab, rank = np.unique(
+        np.array(ticker.dictionary.to_pylist(), dtype=str), return_inverse=True
+    )
+    ids = ticker.indices.to_numpy(zero_copy_only=False)
+    frame["ticker"] = rank.astype(np.int32)[ids]
+    return frame, vocab
+
+
+def arrays_to_table(arrays: Mapping[str, NDArray]) -> pa.Table:
+    """Convert ``day_arrays`` output to a canonical Arrow table."""
+    ticker = pa.DictionaryArray.from_arrays(
+        np.asarray(arrays["ticker"], dtype=np.int32),
+        np.asarray(arrays["tickers"], dtype=str).tolist(),
+    ).cast(_TICKER)
+    cols: dict[str, object] = {
+        "ticker": ticker,
+        "timestamp": np.asarray(arrays["timestamp"], dtype=np.int64),
+    }
+    for c in BAR_COLUMNS:
+        cols[c] = np.asarray(arrays[c], dtype=_DTYPES[c])
+    return pa.table(cols)
+
+
+def write_bars_parquet(path: str | Path, tables: pa.Table | Sequence[pa.Table]) -> Path:
+    """Sort and atomically write one or more bar tables to ``path``."""
+    out = Path(path)
+    parts = [tables] if isinstance(tables, pa.Table) else list(tables)
+    non_empty = [t for t in parts if t.num_rows > 0]
+    if not non_empty:
+        empty_ticker = pa.DictionaryArray.from_arrays(
+            pa.array([], type=pa.int32()), pa.array([], type=pa.string())
+        ).cast(_TICKER)
+        table = pa.table(
+            {
+                "ticker": empty_ticker,
+                "timestamp": np.empty(0, np.int64),
+                **{c: np.empty(0, _DTYPES[c]) for c in BAR_COLUMNS},
+            }
+        )
+    else:
+        names = np.concatenate(
+            [
+                t.column("ticker").to_numpy(zero_copy_only=False).astype(str)
+                for t in non_empty
+            ]
+        )
+        vocab, ids = np.unique(names, return_inverse=True)
+        stamps = np.concatenate(
+            [t.column("timestamp").to_numpy() for t in non_empty]
+        ).astype(np.int64, copy=False)
+        order = np.lexsort((stamps, ids))
+        ticker = pa.DictionaryArray.from_arrays(
+            ids[order].astype(np.int32), vocab.tolist()
+        ).cast(_TICKER)
+        cols: dict[str, object] = {"ticker": ticker, "timestamp": stamps[order]}
+        for c in BAR_COLUMNS:
+            col = np.concatenate([t.column(c).to_numpy() for t in non_empty])
+            cols[c] = col[order].astype(_DTYPES[c], copy=False)
+        table = pa.table(cols)
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    partial = out.with_name(f".{out.name}.{os.getpid()}.partial")
+    try:
+        pq.write_table(table, partial, compression="zstd", use_dictionary=["ticker"])
+        os.replace(partial, out)
+    finally:
+        partial.unlink(missing_ok=True)
+    return out
+
+
+def _member_rows(
+    frame: dict[str, NDArray], vocab: NDArray[np.str_], meta: dict
+) -> NDArray[np.bool_]:
+    """Rows whose name was a member on the row's day."""
+    dates = [day["date"] for day in meta["days"]]
+    midnight = np.array([session_epochs(d, "00:00", "00:00")[0] for d in dates])
+    member = np.array([np.isin(vocab, members_on(meta["members"], d)) for d in dates])
+    day = np.searchsorted(midnight, frame["timestamp"], side="right") - 1
+    return member[day, frame["ticker"]]
+
+
 def load_month(
-    month: str, root: str | Path | None = None, *, point_in_time: bool = False
+    month: str,
+    root: str | Path | None = None,
+    *,
+    point_in_time: bool = False,
+    columns: Sequence[str] | None = None,
 ) -> dict[str, NDArray]:
     """One month of bars as columns ready for ``evaluation_inputs``.
 
     Returns ``timestamp`` (int64 epoch seconds, bar end), ``ticker`` (str)
-    and :data:`BAR_COLUMNS`, sorted by timestamp then ticker::
+    and :data:`BAR_COLUMNS`, sorted by ticker then timestamp::
 
         frame = load_month("2024-03")
         realized, market = evaluation_inputs(frame, ALPACA_SCHEMA, decisions, [300, 900],
@@ -199,31 +333,27 @@ def load_month(
 
     ``point_in_time`` keeps each day's rows only for that day's S&P 500
     members; by default a name added or removed mid-month is kept all month.
-    ``root`` is a directory or a Hub spec (``hf://datasets/<org>/<repo>``);
-    ``None`` is :func:`default_root`.
+    ``columns`` reads only those of :data:`BAR_COLUMNS`. ``root`` is a
+    directory or a Hub spec (``hf://datasets/<org>/<repo>``); ``None`` is
+    :func:`default_root`.
     """
+    wanted = BAR_COLUMNS if columns is None else tuple(dict.fromkeys(columns))
+    wanted = tuple(c for c in wanted if c not in ("ticker", "timestamp"))
+    if unknown := [c for c in wanted if c not in BAR_COLUMNS]:
+        raise ValueError(f"unknown Alpaca bar columns: {unknown}")
     local = resolve_root(root or default_root(), f"{month}-01", f"{month}-01")
     meta = read_month_meta(local, month)
     mdir = month_path(local, month)
-    parts: list[dict[str, NDArray]] = []
-    for day in meta["days"]:
-        with np.load(mdir / day["file"], allow_pickle=False) as z:
-            names = z["tickers"]
-            part = {"timestamp": z["timestamp"], "ticker": names[z["ticker"]]}
-            part.update({c: z[c] for c in BAR_COLUMNS})
-        if point_in_time:
-            keep = np.isin(part["ticker"], members_on(meta["members"], day["date"]))
-            part = {k: v[keep] for k, v in part.items()}
-        parts.append(part)
-    if not parts:
-        return {
-            "timestamp": np.empty(0, np.int64),
-            "ticker": np.empty(0, str),
-            **{c: np.empty(0) for c in BAR_COLUMNS},
-        }
-    frame = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
-    order = np.lexsort((frame["ticker"], frame["timestamp"]))
-    return {k: v[order] for k, v in frame.items()}
+    path = mdir / PARQUET_FILE
+    frame, vocab = (
+        _read_parquet(path, wanted)
+        if path.is_file()
+        else _read_days(mdir, meta, wanted)
+    )
+    if point_in_time and len(frame["timestamp"]):
+        keep = _member_rows(frame, vocab, meta)
+        frame = {k: v[keep] for k, v in frame.items()}
+    return frame | {"ticker": vocab[frame["ticker"]]}
 
 
 def decision_times(
