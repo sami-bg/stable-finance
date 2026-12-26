@@ -100,12 +100,20 @@ class Trades:
         if self.exit_price is not None:
             price = np.asarray(self.exit_price, dtype=np.float64)
             if price.shape != (n,) or (np.isfinite(price) & (price <= 0)).any():
-                raise ValueError("exit_price must be one positive price (or NaN) per trade")
+                raise ValueError(
+                    "exit_price must be one positive price (or NaN) per trade"
+                )
         efq = None if self.efq is None else _efq_array(self.efq)
         if efq is not None and efq.shape != (n,):
             raise ValueError("efq must be one value per trade")
-        for name, value in (("assets", assets), ("entry", entry), ("exit", exit_), ("size", size),
-                            ("exit_price", price), ("efq", efq)):
+        for name, value in (
+            ("assets", assets),
+            ("entry", entry),
+            ("exit", exit_),
+            ("size", size),
+            ("exit_price", price),
+            ("efq", efq),
+        ):
             object.__setattr__(self, name, value)
 
     def __len__(self) -> int:
@@ -117,8 +125,8 @@ class EventLedger:
     """Per trade, in the order given: where it filled and what it earned, as returns on equity."""
 
     slot: NDArray[np.int64]
-    entry_fill_time: NDArray[np.int64]     # -1 where the entry never filled
-    exit_fill_time: NDArray[np.int64]      # -1 where the exit never filled (still open)
+    entry_fill_time: NDArray[np.int64]  # -1 where the entry never filled
+    exit_fill_time: NDArray[np.int64]  # -1 where the exit never filled (still open)
     entry_price: NDArray[np.float64]
     exit_price: NDArray[np.float64]
     gross: NDArray[np.float64]
@@ -164,7 +172,7 @@ def _slots(start: NDArray[np.int64], end: NDArray[np.int64]) -> NDArray[np.int64
     """Column per trade over decision indices [start, end]; a column is reused only after its trade's end."""
     slot = np.empty(len(start), np.int64)
     free: list[int] = []
-    busy: list[tuple[int, int]] = []              # (end, slot)
+    busy: list[tuple[int, int]] = []  # (end, slot)
     n = 0
     for i in np.argsort(start, kind="stable"):
         while busy and busy[0][0] < start[i]:
@@ -179,12 +187,25 @@ def _slots(start: NDArray[np.int64], end: NDArray[np.int64]) -> NDArray[np.int64
 
 def _days(decisions: NDArray[np.int64], timezone: str) -> NDArray[np.str_]:
     zone = ZoneInfo(timezone)
-    return np.array([dt.datetime.fromtimestamp(int(t), zone).strftime("%Y-%m-%d") for t in decisions])
+    return np.array(
+        [
+            dt.datetime.fromtimestamp(int(t), zone).strftime("%Y-%m-%d")
+            for t in decisions
+        ]
+    )
 
 
-def event_inputs(trades: Trades, tape: Mapping, *, time: str = "timestamp", asset: str = "ticker",
-                 bid: str = "bid_price", ask: str = "ask_price", delay_seconds: int = 5,
-                 max_exit_wait: int = 1_000_000):
+def event_inputs(
+    trades: Trades,
+    tape: Mapping,
+    *,
+    time: str = "timestamp",
+    asset: str = "ticker",
+    bid: str = "bid_price",
+    ask: str = "ask_price",
+    delay_seconds: int = 5,
+    max_exit_wait: int = 1_000_000,
+):
     """The grid an event backtest runs on: ``(weights, realized, market, slot, exit index, efq)``.
 
     ``weights`` holds each trade's size in its slot from its entry decision
@@ -197,8 +218,11 @@ def event_inputs(trades: Trades, tape: Mapping, *, time: str = "timestamp", asse
     if delay_seconds < 0:
         raise ValueError("delay_seconds must be non-negative")
     reader = _Tape(tape, time, asset, bid, ask)
-    auction = (np.isfinite(trades.exit_price) if trades.exit_price is not None
-               else np.zeros(len(trades), bool))
+    auction = (
+        np.isfinite(trades.exit_price)
+        if trades.exit_price is not None
+        else np.zeros(len(trades), bool)
+    )
     decisions = np.unique(np.r_[trades.entry, trades.exit])
     a = np.searchsorted(decisions, trades.entry)
     b = np.searchsorted(decisions, trades.exit)
@@ -215,7 +239,10 @@ def event_inputs(trades: Trades, tape: Mapping, *, time: str = "timestamp", asse
             b[i], stuck[i] = js[ok[0]], False
     slot = _slots(a, np.where(stuck, len(decisions), b))
     n_d, n_a = len(decisions), int(slot.max()) + 1
-    cols = {q: np.full((n_d, n_a), np.nan) for q in ("bid_price", "ask_price", "exec_bid_price", "exec_ask_price")}
+    cols = {
+        q: np.full((n_d, n_a), np.nan)
+        for q in ("bid_price", "ask_price", "exec_bid_price", "exec_ask_price")
+    }
     weights, realized = np.zeros((n_d, n_a)), np.full((n_d, n_a), np.nan)
     efq = None if trades.efq is None else np.zeros((n_d, n_a))
     for i in range(len(trades)):
@@ -228,63 +255,134 @@ def event_inputs(trades: Trades, tape: Mapping, *, time: str = "timestamp", asse
         cols["exec_bid_price"][js, s], cols["exec_ask_price"][js, s] = xb, xa
         mid = np.where(_quoted(qb, qa), (qb + qa) / 2, np.nan)
         good = np.flatnonzero(np.isfinite(mid))
-        if len(good):                                          # a missing mid holds the last good one
-            last = np.maximum.accumulate(np.where(np.isfinite(mid), np.arange(len(mid)), -1))
+        if len(good):  # a missing mid holds the last good one
+            last = np.maximum.accumulate(
+                np.where(np.isfinite(mid), np.arange(len(mid)), -1)
+            )
             mid = np.where(last >= 0, mid[np.maximum(last, 0)], np.nan)
         with np.errstate(invalid="ignore", divide="ignore"):
             realized[js[:-1], s] = mid[1:] / mid[:-1] - 1
-        weights[a[i]:b[i], s] = trades.size[i]
+        weights[a[i] : b[i], s] = trades.size[i]
         if efq is not None:
             efq[js, s] = trades.efq[i]
-    horizon = np.array([TO_CLOSE if auction.all() else int(np.median(trades.exit - trades.entry))])
+    horizon = np.array(
+        [TO_CLOSE if auction.all() else int(np.median(trades.exit - trades.entry))]
+    )
     assets = np.array([f"slot{k}" for k in range(n_a)])
-    return (PortfolioWeights(weights[:, :, None], decisions, assets, horizon),
-            ForwardReturns(realized[:, :, None], decisions, assets, horizon),
-            MarketData(cols, decisions, assets), slot, a, b, efq)
+    return (
+        PortfolioWeights(weights[:, :, None], decisions, assets, horizon),
+        ForwardReturns(realized[:, :, None], decisions, assets, horizon),
+        MarketData(cols, decisions, assets),
+        slot,
+        a,
+        b,
+        efq,
+    )
 
 
-def event_backtest(trades: Trades, tape: Mapping, *, config: BacktestConfig = DEFAULT_BACKTEST,
-                   time: str = "timestamp", asset: str = "ticker", bid: str = "bid_price",
-                   ask: str = "ask_price", delay_seconds: int = 5, timezone: str = "America/New_York",
-                   with_series: bool = False) -> EventResult:
+def event_backtest(
+    trades: Trades,
+    tape: Mapping,
+    *,
+    config: BacktestConfig = DEFAULT_BACKTEST,
+    time: str = "timestamp",
+    asset: str = "ticker",
+    bid: str = "bid_price",
+    ask: str = "ask_price",
+    delay_seconds: int = 5,
+    timezone: str = "America/New_York",
+    with_series: bool = False,
+) -> EventResult:
     """Trade ``trades`` against ``tape`` under ``config`` (its cost model and EFQ; ``holding`` is set to drift).
 
     Days, for daily annualization, are calendar dates in ``timezone``.
     Returns the harness's report and a per-trade :class:`EventLedger`.
     """
     if config.cost_model not in ("mid", "cross"):
-        raise ValueError("event_backtest prices fills at the mid or the touch: cost_model 'mid' or 'cross'")
+        raise ValueError(
+            "event_backtest prices fills at the mid or the touch: cost_model 'mid' or 'cross'"
+        )
     config = config.replace(holding="drift", rebalance="every_decision")
     weights, realized, market, slot, a, b, efq = event_inputs(
-        trades, tape, time=time, asset=asset, bid=bid, ask=ask, delay_seconds=delay_seconds)
+        trades,
+        tape,
+        time=time,
+        asset=asset,
+        bid=bid,
+        ask=ask,
+        delay_seconds=delay_seconds,
+    )
     days = _days(weights.decisions, timezone)
-    report = run_backtest(weights, realized, market=market, days=days, config=config, efq=efq,
-                          with_series=with_series)
+    report = run_backtest(
+        weights,
+        realized,
+        market=market,
+        days=days,
+        config=config,
+        efq=efq,
+        with_series=with_series,
+    )
     # the same fills, kept for the ledger
-    fills = fill_path(weights, market, model=config.cost_model, efq=config.efq if efq is None else efq,
-                      drift=realized.values)
+    fills = fill_path(
+        weights,
+        market,
+        model=config.cost_model,
+        efq=config.efq if efq is None else efq,
+        drift=realized.values,
+    )
     held = positions_from_fills(fills, drift=realized.values).values[:, :, 0]
-    q, price, mid = fills.quantity[:, :, 0], fills.price[:, :, 0], fills.mid_price[:, :, 0]
+    q, price, mid = (
+        fills.quantity[:, :, 0],
+        fills.price[:, :, 0],
+        fills.mid_price[:, :, 0],
+    )
     with np.errstate(invalid="ignore", divide="ignore"):
         slip = np.where(q != 0, (price - mid) / mid, 0.0)
     # Each fill's fees, as the report charged them, so a trade's ledger cost
     # sums with the others' to the report's.
-    fee = (fee_cost(q, market.get("mid") if config.fee_per_share is not None else None,
-                    **config.fees) if config.fees else None)
-    pnl = np.where(np.isfinite(realized.values[:, :, 0]), held * realized.values[:, :, 0], 0.0)
+    fee = (
+        fee_cost(
+            q,
+            market.get("mid") if config.fee_per_share is not None else None,
+            **config.fees,
+        )
+        if config.fees
+        else None
+    )
+    pnl = np.where(
+        np.isfinite(realized.values[:, :, 0]), held * realized.values[:, :, 0], 0.0
+    )
     n = len(trades)
-    out = {k: np.full(n, np.nan) for k in ("entry_price", "exit_price", "gross", "cost")}
+    out = {
+        k: np.full(n, np.nan) for k in ("entry_price", "exit_price", "gross", "cost")
+    }
     t_in, t_out = np.full(n, -1, np.int64), np.full(n, -1, np.int64)
     for i in range(n):
         s, js = slot[i], np.arange(a[i], b[i] + 1)
         traded = js[q[js, s] != 0]
         if len(traded):
-            t_in[i], out["entry_price"][i] = weights.decisions[traded[0]], price[traded[0], s]
+            t_in[i], out["entry_price"][i] = (
+                weights.decisions[traded[0]],
+                price[traded[0], s],
+            )
         if len(traded) > 1:
-            t_out[i], out["exit_price"][i] = weights.decisions[traded[-1]], price[traded[-1], s]
+            t_out[i], out["exit_price"][i] = (
+                weights.decisions[traded[-1]],
+                price[traded[-1], s],
+            )
         out["gross"][i] = pnl[js, s].sum()
         out["cost"][i] = (q[js, s] * slip[js, s]).sum()
         if fee is not None:
             out["cost"][i] += fee[js, s].sum()
-    return EventResult(report, EventLedger(slot, t_in, t_out, out["entry_price"], out["exit_price"],
-                                           out["gross"], out["cost"]))
+    return EventResult(
+        report,
+        EventLedger(
+            slot,
+            t_in,
+            t_out,
+            out["entry_price"],
+            out["exit_price"],
+            out["gross"],
+            out["cost"],
+        ),
+    )

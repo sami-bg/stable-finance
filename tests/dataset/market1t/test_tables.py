@@ -11,8 +11,28 @@ from stable_finance.dataset import (
 
 def _stats(tmp_path):
     values = np.array(
-        [-2.0, -1.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0,
-         7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0],
+        [
+            -2.0,
+            -1.0,
+            -1.0,
+            0.0,
+            1.0,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+            7.0,
+            8.0,
+            9.0,
+            10.0,
+            11.0,
+            12.0,
+            13.0,
+            14.0,
+            15.0,
+            16.0,
+        ],
         dtype=np.float32,
     )
     quantiles = np.linspace(values[0], values[-1], 64, dtype=np.float32)
@@ -62,9 +82,7 @@ def test_uniform_refuses_a_table_without_exact_order_statistics(tmp_path):
     stats = _stats(tmp_path)
     stats.sorted_values = None
     with np.testing.assert_raises_regex(ValueError, "exact order statistics"):
-        stats.uniform_score(
-            np.array([[0.0]]), "2023-01-03", 300, ["return"], [900]
-        )
+        stats.uniform_score(np.array([[0.0]]), "2023-01-03", 300, ["return"], [900])
 
 
 def test_table_builder_owns_moments_quantiles_and_exact_order_statistics():

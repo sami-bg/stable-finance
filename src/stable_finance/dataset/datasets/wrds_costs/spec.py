@@ -85,8 +85,16 @@ from stable_finance.dataset.market import MarketData
 # ── the table ────────────────────────────────────────────────────────────────
 
 #: Stored columns, in order.
-COLUMNS = ("date", "ticker", "quoted_bp", "effective_bp", "efq_raw", "efq",
-           "efq_filled", "cost_bp")
+COLUMNS = (
+    "date",
+    "ticker",
+    "quoted_bp",
+    "effective_bp",
+    "efq_raw",
+    "efq",
+    "efq_filled",
+    "cost_bp",
+)
 
 #: The clip on the ratio (the causal-fwm-v1 default).
 EFQ_CAP = 2.0
@@ -126,19 +134,28 @@ def resolve_years(root: str | Path | None, years: Iterable[int]) -> Path:
         from huggingface_hub import snapshot_download
     except ModuleNotFoundError as error:
         raise ModuleNotFoundError(
-            "Reading the cost table from the Hub requires `uv sync --extra hf`") from error
+            "Reading the cost table from the Hub requires `uv sync --extra hf`"
+        ) from error
     repo_type, repo_id, revision, subdir = parse_hub(str(root))
     prefix = f"{subdir}/" if subdir else ""
-    patterns = [f"{prefix}data/costs_{int(y)}.parquet" for y in years] + [f"{prefix}README.md"]
+    patterns = [f"{prefix}data/costs_{int(y)}.parquet" for y in years] + [
+        f"{prefix}README.md"
+    ]
     local = cache_root() / repo_id.replace("/", "--")
     if revision:
         local = local.with_name(f"{local.name}@{revision}")
-    snapshot_download(repo_id, repo_type=repo_type, revision=revision,
-                      allow_patterns=patterns, local_dir=local)
+    snapshot_download(
+        repo_id,
+        repo_type=repo_type,
+        revision=revision,
+        allow_patterns=patterns,
+        local_dir=local,
+    )
     return local / subdir if subdir else local
 
 
 # ── the rules ────────────────────────────────────────────────────────────────
+
 
 def usable(quoted: ArrayLike, effective: ArrayLike) -> NDArray[np.bool_]:
     """Stock-days whose ratio is defined: ``0 < quoted < 50%`` and ``effective > 0``.
@@ -170,9 +187,16 @@ def raw_ratio(quoted_frac: ArrayLike, effective_frac: ArrayLike) -> NDArray[np.f
 def _check_rules(cap, fill) -> None:
     if cap is not None and not (np.isfinite(cap) and cap > 0):
         raise ValueError("cap must be a positive number or None")
-    if not (fill is None or fill == "median"
-            or (isinstance(fill, (int, float)) and not isinstance(fill, bool)
-                and np.isfinite(fill) and fill >= 0)):
+    if not (
+        fill is None
+        or fill == "median"
+        or (
+            isinstance(fill, (int, float))
+            and not isinstance(fill, bool)
+            and np.isfinite(fill)
+            and fill >= 0
+        )
+    ):
         raise ValueError("fill must be 'median', a non-negative number, or None")
 
 
@@ -195,8 +219,9 @@ def day_fill(clipped: NDArray[np.float32], fill="median") -> np.float32:
     return np.float32(fill)
 
 
-def charged_efq(dates: ArrayLike, ratio: ArrayLike, *, cap: float | None = EFQ_CAP,
-                fill="median") -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
+def charged_efq(
+    dates: ArrayLike, ratio: ArrayLike, *, cap: float | None = EFQ_CAP, fill="median"
+) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
     """``(efq, filled)`` per row: the ratio after the clip, and the day's fill where it is NaN.
 
     ``dates`` labels each row's day; the fill is computed per day from that
@@ -218,8 +243,10 @@ def charged_efq(dates: ArrayLike, ratio: ArrayLike, *, cap: float | None = EFQ_C
 
 # ── reading it ───────────────────────────────────────────────────────────────
 
-def load_year(year: int, root: str | Path | None = None,
-              columns: Iterable[str] | None = None):
+
+def load_year(
+    year: int, root: str | Path | None = None, columns: Iterable[str] | None = None
+):
     """One year of the table as a pandas DataFrame, as stored (needs pandas and pyarrow)."""
     import pandas as pd
 
@@ -239,8 +266,12 @@ def decision_dates(decisions: ArrayLike) -> NDArray[np.str_]:
     stamps = np.asarray(decisions)
     if stamps.dtype.kind == "M":
         stamps = stamps.astype("datetime64[s]").astype(np.int64)
-    return np.asarray([dt.datetime.fromtimestamp(int(s), EASTERN_TIME).strftime("%Y-%m-%d")
-                       for s in stamps.tolist()])
+    return np.asarray(
+        [
+            dt.datetime.fromtimestamp(int(s), EASTERN_TIME).strftime("%Y-%m-%d")
+            for s in stamps.tolist()
+        ]
+    )
 
 
 class CostTable:
@@ -259,15 +290,23 @@ class CostTable:
     table has no rows for is refused.
     """
 
-    def __init__(self, years: Iterable[int], root: str | Path | None = None, *,
-                 cap: float | None = EFQ_CAP, fill="median"):
+    def __init__(
+        self,
+        years: Iterable[int],
+        root: str | Path | None = None,
+        *,
+        cap: float | None = EFQ_CAP,
+        fill="median",
+    ):
         _check_rules(cap, fill)
         self.cap, self.fill = cap, fill
         years = sorted({int(y) for y in years})
         local = resolve_years(root, years)
         self.days: dict[str, tuple] = {}
         for year in years:
-            frame = load_year(year, local, columns=["date", "ticker", "quoted_bp", "efq_raw"])
+            frame = load_year(
+                year, local, columns=["date", "ticker", "quoted_bp", "efq_raw"]
+            )
             for day, group in frame.groupby("date", sort=True):
                 tickers = group["ticker"].to_numpy().astype(str)
                 order = np.argsort(tickers, kind="stable")
@@ -287,15 +326,16 @@ class CostTable:
         hit = (names[at] == tickers) if len(names) else np.zeros(len(tickers), bool)
         return at, hit, efq, own, quoted, fill_value
 
-    def efq(self, date: str, tickers: ArrayLike) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
+    def efq(
+        self, date: str, tickers: ArrayLike
+    ) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
         """``(efq, own)``: each ticker's charged EFQ that day, and whether it is its own ratio.
 
         ``own`` is False where the day's fill was charged: the ticker is not
         in the table that day, or its row has no usable ratio.
         """
         at, hit, efq, own, _, fill_value = self._lookup(date, tickers)
-        return (np.where(hit, efq[at], fill_value).astype(np.float32),
-                hit & own[at])
+        return (np.where(hit, efq[at], fill_value).astype(np.float32), hit & own[at])
 
     def quoted_bp(self, date: str, tickers: ArrayLike) -> NDArray[np.float64]:
         """Each ticker's session quoted spread in bp that day; NaN where not listed."""
@@ -311,14 +351,19 @@ class CostTable:
         efq, _ = self.efq(date, tickers)
         return efq.astype(np.float64) * self.quoted_bp(date, tickers)
 
-    def on_grid(self, field: str, decisions: ArrayLike, assets: ArrayLike) -> NDArray[np.float64]:
+    def on_grid(
+        self, field: str, decisions: ArrayLike, assets: ArrayLike
+    ) -> NDArray[np.float64]:
         """``(decision, asset)`` array of ``field`` for each decision's stock-day.
 
         ``field`` is ``"efq"``, ``"quoted_bp"`` or ``"cost_bp"``; ``decisions``
         are epoch seconds (or ``datetime64``), dated in New York.
         """
-        reader = {"efq": lambda d, a: self.efq(d, a)[0], "quoted_bp": self.quoted_bp,
-                  "cost_bp": self.cost_bp}.get(field)
+        reader = {
+            "efq": lambda d, a: self.efq(d, a)[0],
+            "quoted_bp": self.quoted_bp,
+            "cost_bp": self.cost_bp,
+        }.get(field)
         if reader is None:
             raise ValueError(f"field {field!r}; expected efq, quoted_bp or cost_bp")
         dates = decision_dates(decisions)
@@ -342,5 +387,6 @@ def with_stock_day_cost(market: MarketData, table: CostTable) -> MarketData:
     half = table.on_grid("cost_bp", market.decisions, market.assets) / (2 * BP)
     columns = dict(market.columns)
     columns["half_spread"] = half
-    return MarketData(columns, market.decisions, market.assets,
-                      market.estimated | {"half_spread"})
+    return MarketData(
+        columns, market.decisions, market.assets, market.estimated | {"half_spread"}
+    )

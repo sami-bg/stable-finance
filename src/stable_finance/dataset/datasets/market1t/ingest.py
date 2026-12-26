@@ -109,7 +109,10 @@ import pandas as pd
 from streaming import MDSWriter
 from tqdm import tqdm
 
-from stable_finance.dataset.datasets.market1t.mosaic import MDS_COLUMNS, flush_observations
+from stable_finance.dataset.datasets.market1t.mosaic import (
+    MDS_COLUMNS,
+    flush_observations,
+)
 from stable_finance.dataset.datasets.market1t.spec import (
     MARKET_SCHEMA,
     MarketSchedule,
@@ -133,7 +136,9 @@ DEFAULT_MOSAIC_DIR = os.environ.get("MOSAIC_DIR", None)
 DEFAULT_RISK_FACTOR_DIR = os.environ.get("RISK_FACTOR_DIR", None)
 
 
-def discover_trading_days(base_path: Path, start: str, end: str) -> list[tuple[str, Path]]:
+def discover_trading_days(
+    base_path: Path, start: str, end: str
+) -> list[tuple[str, Path]]:
     """Find all trading day directories within a date range.
 
     Args:
@@ -152,9 +157,7 @@ def discover_trading_days(base_path: Path, start: str, end: str) -> list[tuple[s
     while (y, m) <= (end_y, end_m):
         month_dir = base_path / str(y) / f"{m:02d}"
         if month_dir.exists():
-            results.extend(
-                (d.stem, d) for d in sorted(month_dir.iterdir())
-            )
+            results.extend((d.stem, d) for d in sorted(month_dir.iterdir()))
         m += 1
         if m > 12:
             m = 1
@@ -335,12 +338,14 @@ def convert_period(
                     f"inf in features for {ticker} on {date_str}"
                 )
 
-                buffer.append({
-                    "ticker": str(ticker),
-                    "date": date_str,
-                    "ts_interval": ts_sec,
-                    "features": features,
-                })
+                buffer.append(
+                    {
+                        "ticker": str(ticker),
+                        "date": date_str,
+                        "ts_interval": ts_sec,
+                        "features": features,
+                    }
+                )
 
             partitions_in_buffer += 1
             pbar.update(1)
@@ -371,9 +376,7 @@ _FFILL_INDICES = MARKET_SCHEMA.forward_fill_indices
 _ZEROFILL_INDICES = MARKET_SCHEMA.zero_fill_indices
 
 
-def discover_ticker_partitions(
-    day_dir: Path, tickers: list[str]
-) -> dict[str, int]:
+def discover_ticker_partitions(day_dir: Path, tickers: list[str]) -> dict[str, int]:
     """Scan partitions of one day to find which partition holds each ticker.
 
     Returns:
@@ -406,8 +409,11 @@ def discover_ticker_partitions(
 
 
 def convert_risk_factors(
-    base_path: Path, out_dir: Path, tickers: list[str],
-    start: str, end: str,
+    base_path: Path,
+    out_dir: Path,
+    tickers: list[str],
+    start: str,
+    end: str,
 ) -> None:
     """Extract risk factor data as dense 1Hz numpy arrays.
 
@@ -419,7 +425,9 @@ def convert_risk_factors(
     if not trading_days:
         raise ValueError(f"No trading days found in {base_path} for {start}–{end}")
 
-    print(f"Risk factor extraction: {len(trading_days)} trading days, tickers={tickers}")
+    print(
+        f"Risk factor extraction: {len(trading_days)} trading days, tickers={tickers}"
+    )
 
     # Discover partitions from the LAST (most recent) trading day
     last_date_str, last_day_dir = trading_days[-1]
@@ -451,7 +459,9 @@ def convert_risk_factors(
             df = df[df["ticker"] == ticker]
 
             if df.empty:
-                print(f"  WARNING: {ticker} not found in partition={partition_id} on {date_str}")
+                print(
+                    f"  WARNING: {ticker} not found in partition={partition_id} on {date_str}"
+                )
                 continue
 
             df = df.sort_values("ts_interval")
@@ -511,8 +521,14 @@ def convert_risk_factors(
         print(f"  {ticker}: {stacked.shape} saved to {ticker_dir}")
 
 
-def main(argv=None, *, default_base_path=None, default_metadata_path=None,
-         default_output=None, default_risk_factor_dir=None):
+def main(
+    argv=None,
+    *,
+    default_base_path=None,
+    default_metadata_path=None,
+    default_output=None,
+    default_risk_factor_dir=None,
+):
     parser = argparse.ArgumentParser(
         description="Convert polygon snapshot data to MosaicML Streaming format."
     )
@@ -557,7 +573,7 @@ def main(argv=None, *, default_base_path=None, default_metadata_path=None,
         default=None,
         metavar="TICKER",
         help="Extract risk factor data instead of MDS conversion. "
-             "Provide one or more tickers (e.g. IWM SPY).",
+        "Provide one or more tickers (e.g. IWM SPY).",
     )
     parser.add_argument(
         "--output",
@@ -575,10 +591,14 @@ def main(argv=None, *, default_base_path=None, default_metadata_path=None,
 
     # Risk factor extraction mode
     if args.risk_factors:
-        rf_out = Path(args.output) if args.output else (
-            Path(default_risk_factor_dir or DEFAULT_RISK_FACTOR_DIR)
-            if (default_risk_factor_dir or DEFAULT_RISK_FACTOR_DIR)
-            else base_path.parent / (base_path.name + "_risk_factors")
+        rf_out = (
+            Path(args.output)
+            if args.output
+            else (
+                Path(default_risk_factor_dir or DEFAULT_RISK_FACTOR_DIR)
+                if (default_risk_factor_dir or DEFAULT_RISK_FACTOR_DIR)
+                else base_path.parent / (base_path.name + "_risk_factors")
+            )
         )
         print("Risk factor extraction mode")
         print(f"Input:  {base_path}")
@@ -587,10 +607,14 @@ def main(argv=None, *, default_base_path=None, default_metadata_path=None,
         print("\nRisk factor extraction done.")
         return
 
-    out_base = Path(args.output) if args.output else (
-        Path(default_output or DEFAULT_MOSAIC_DIR)
-        if (default_output or DEFAULT_MOSAIC_DIR)
-        else base_path.parent / (base_path.name + "_mosaic_" + args.cal_freq)
+    out_base = (
+        Path(args.output)
+        if args.output
+        else (
+            Path(default_output or DEFAULT_MOSAIC_DIR)
+            if (default_output or DEFAULT_MOSAIC_DIR)
+            else base_path.parent / (base_path.name + "_mosaic_" + args.cal_freq)
+        )
     )
 
     schedule = MarketSchedule(args.holiday_csv) if args.holiday_csv else None
@@ -612,7 +636,9 @@ def main(argv=None, *, default_base_path=None, default_metadata_path=None,
     print(f"Metadata filter: {'enabled' if ticker_filter is not None else 'disabled'}")
     print(f"Periods: {len(period_keys)}")
     print(f"Parallel writers: {args.n_writers}")
-    print(f"Buffer flush every {BUFFER_FLUSH_PARTITIONS} partitions (~20K observations)")
+    print(
+        f"Buffer flush every {BUFFER_FLUSH_PARTITIONS} partitions (~20K observations)"
+    )
     for year, mm in period_keys:
         print(f"  {year}/{mm}")
     print()
@@ -621,18 +647,30 @@ def main(argv=None, *, default_base_path=None, default_metadata_path=None,
     if args.n_writers == 1:
         for period_key in period_keys:
             n_days, n_parts, n_obs = discover_and_convert_period(
-                base_path, out_base, period_key, args.cal_freq, ticker_filter,
-                pbar_position=0, schedule=schedule,
+                base_path,
+                out_base,
+                period_key,
+                args.cal_freq,
+                ticker_filter,
+                pbar_position=0,
+                schedule=schedule,
             )
             label = f"{period_key[0]}/{period_key[1]}"
-            tqdm.write(f"{label} complete: {n_days} days, {n_parts:,} partitions, {n_obs:,} observations")
+            tqdm.write(
+                f"{label} complete: {n_days} days, {n_parts:,} partitions, {n_obs:,} observations"
+            )
     else:
         with ProcessPoolExecutor(max_workers=args.n_writers) as pool:
             futures = {}
             for i, period_key in enumerate(period_keys):
                 fut = pool.submit(
                     discover_and_convert_period,
-                    base_path, out_base, period_key, args.cal_freq, ticker_filter, i,
+                    base_path,
+                    out_base,
+                    period_key,
+                    args.cal_freq,
+                    ticker_filter,
+                    i,
                     schedule,
                 )
                 futures[fut] = period_key
@@ -642,7 +680,9 @@ def main(argv=None, *, default_base_path=None, default_metadata_path=None,
                 label = f"{period_key[0]}/{period_key[1]}"
                 try:
                     n_days, n_parts, n_obs = fut.result()
-                    tqdm.write(f"{label} complete: {n_days} days, {n_parts:,} partitions, {n_obs:,} observations")
+                    tqdm.write(
+                        f"{label} complete: {n_days} days, {n_parts:,} partitions, {n_obs:,} observations"
+                    )
                 except Exception as e:
                     tqdm.write(f"{label} FAILED: {e}")
 
@@ -650,6 +690,7 @@ def main(argv=None, *, default_base_path=None, default_metadata_path=None,
 
 
 # ── monthly driver ───────────────────────────────────────────────────────────
+
 
 def discover_months(raw_root: Path, start: str | None, end: str | None) -> list[str]:
     months = []
@@ -671,11 +712,30 @@ def already_sharded(mosaic_dir: Path, ym: str) -> bool:
     return out.is_dir() and any(out.iterdir())
 
 
-def shard_command(ym: str, raw_root: Path, mosaic_dir: Path, metadata: str | None,
-                  holiday_csv: str | None) -> list[str]:
-    cmd = [sys.executable, "-m", "stable_finance.dataset.datasets.market1t.ingest",
-           "--start", ym, "--end", ym, "--base-path", str(raw_root),
-           "--output", str(mosaic_dir), "--cal-freq", "mnth", "--n-writers", "1"]
+def shard_command(
+    ym: str,
+    raw_root: Path,
+    mosaic_dir: Path,
+    metadata: str | None,
+    holiday_csv: str | None,
+) -> list[str]:
+    cmd = [
+        sys.executable,
+        "-m",
+        "stable_finance.dataset.datasets.market1t.ingest",
+        "--start",
+        ym,
+        "--end",
+        ym,
+        "--base-path",
+        str(raw_root),
+        "--output",
+        str(mosaic_dir),
+        "--cal-freq",
+        "mnth",
+        "--n-writers",
+        "1",
+    ]
     if metadata:
         cmd += ["--metadata", metadata]
     if holiday_csv:
@@ -683,9 +743,18 @@ def shard_command(ym: str, raw_root: Path, mosaic_dir: Path, metadata: str | Non
     return cmd
 
 
-def run(months: list[str], *, raw_root: Path, mosaic_dir: Path, log_dir: Path,
-        metadata: str | None, holiday_csv: str | None, group_size: int,
-        force: bool, log=print) -> list[str]:
+def run(
+    months: list[str],
+    *,
+    raw_root: Path,
+    mosaic_dir: Path,
+    log_dir: Path,
+    metadata: str | None,
+    holiday_csv: str | None,
+    group_size: int,
+    force: bool,
+    log=print,
+) -> list[str]:
     """Shard ``months`` in groups; returns the months that failed."""
     log_dir.mkdir(parents=True, exist_ok=True)
     mosaic_dir.mkdir(parents=True, exist_ok=True)
@@ -694,19 +763,29 @@ def run(months: list[str], *, raw_root: Path, mosaic_dir: Path, log_dir: Path,
     if skipped:
         log(f"Skipping {len(skipped)} already-sharded months: {' '.join(skipped)}")
     if not pending:
-        log(f"Nothing to do -- all {len(months)} months already present in {mosaic_dir}.")
+        log(
+            f"Nothing to do -- all {len(months)} months already present in {mosaic_dir}."
+        )
         return []
     log(f"Sharding {len(pending)} months in groups of {group_size}. Logs: {log_dir}")
     failed: list[str] = []
     for i in range(0, len(pending), group_size):
-        group = pending[i:i + group_size]
+        group = pending[i : i + group_size]
         log(f"=== Group {i // group_size + 1}: {' '.join(group)} ===")
         procs = []
         for ym in group:
             logf = open(log_dir / f"{ym}.log", "w")
-            procs.append((ym, logf, subprocess.Popen(
-                shard_command(ym, raw_root, mosaic_dir, metadata, holiday_csv),
-                stdout=logf, stderr=subprocess.STDOUT)))
+            procs.append(
+                (
+                    ym,
+                    logf,
+                    subprocess.Popen(
+                        shard_command(ym, raw_root, mosaic_dir, metadata, holiday_csv),
+                        stdout=logf,
+                        stderr=subprocess.STDOUT,
+                    ),
+                )
+            )
         for ym, logf, proc in procs:
             rc = proc.wait()
             logf.close()
@@ -723,29 +802,46 @@ def run(months: list[str], *, raw_root: Path, mosaic_dir: Path, log_dir: Path,
 
 
 def shard_main(argv=None) -> int:
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("months", nargs="*", help="YYYY-MM ...; default: discover under --raw-dir")
-    p.add_argument("--raw-dir", default=os.environ.get("RAW_DATA_DIR"),
-                   required=not os.environ.get("RAW_DATA_DIR"))
-    p.add_argument("--mosaic-dir", default=os.environ.get("MOSAIC_DIR"),
-                   required=not os.environ.get("MOSAIC_DIR"))
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument(
+        "months", nargs="*", help="YYYY-MM ...; default: discover under --raw-dir"
+    )
+    p.add_argument(
+        "--raw-dir",
+        default=os.environ.get("RAW_DATA_DIR"),
+        required=not os.environ.get("RAW_DATA_DIR"),
+    )
+    p.add_argument(
+        "--mosaic-dir",
+        default=os.environ.get("MOSAIC_DIR"),
+        required=not os.environ.get("MOSAIC_DIR"),
+    )
     p.add_argument("--metadata", default=os.environ.get("METADATA_PATH"))
     p.add_argument("--holiday-csv", default=os.environ.get("HOLIDAY_CSV"))
     p.add_argument("--log-dir", default=None, help="default: <mosaic-dir>/.shard_logs")
     p.add_argument("--start", default=None)
     p.add_argument("--end", default=None)
-    p.add_argument("--group-size", type=int, default=int(os.environ.get("GROUP_SIZE", "8")))
+    p.add_argument(
+        "--group-size", type=int, default=int(os.environ.get("GROUP_SIZE", "8"))
+    )
     p.add_argument("--force", action="store_true")
     args = p.parse_args(argv)
     raw_root, mosaic_dir = Path(args.raw_dir), Path(args.mosaic_dir)
     months = list(args.months) or discover_months(raw_root, args.start, args.end)
     if not months:
         raise SystemExit(f"No months to shard under {raw_root}.")
-    failed = run(months, raw_root=raw_root, mosaic_dir=mosaic_dir,
-                 log_dir=Path(args.log_dir) if args.log_dir else mosaic_dir / ".shard_logs",
-                 metadata=args.metadata, holiday_csv=args.holiday_csv,
-                 group_size=args.group_size, force=args.force)
+    failed = run(
+        months,
+        raw_root=raw_root,
+        mosaic_dir=mosaic_dir,
+        log_dir=Path(args.log_dir) if args.log_dir else mosaic_dir / ".shard_logs",
+        metadata=args.metadata,
+        holiday_csv=args.holiday_csv,
+        group_size=args.group_size,
+        force=args.force,
+    )
     return 1 if failed else 0
 
 
@@ -795,9 +891,15 @@ def month_range(first: str, last: str) -> list[str]:
     return [f"{p.year}-{p.month:02d}" for p in idx]
 
 
-def build_industry_map(funda_path, siccodes_path, gvkey_link_path, *,
-                       first_month: str = FIRST_MONTH, last_month: str = LAST_MONTH,
-                       log=print):
+def build_industry_map(
+    funda_path,
+    siccodes_path,
+    gvkey_link_path,
+    *,
+    first_month: str = FIRST_MONTH,
+    last_month: str = LAST_MONTH,
+    log=print,
+):
     """Return the (month, ticker, ff49) DataFrame."""
     import pandas as pd
 
@@ -810,8 +912,10 @@ def build_industry_map(funda_path, siccodes_path, gvkey_link_path, *,
     funda["datadate"] = pd.to_datetime(funda.datadate)
     funda["ff49"] = sic_to_ff49(funda.sich.values, lo, hi, ff)
     unmatched = int(funda.ff49.isna().sum())
-    log(f"funda: {len(funda)} rows with sich, {funda.gvkey.nunique()} gvkeys; "
-        f"{unmatched} ({unmatched / max(1, len(funda)):.2%}) match no FF49 range -> dropped")
+    log(
+        f"funda: {len(funda)} rows with sich, {funda.gvkey.nunique()} gvkeys; "
+        f"{unmatched} ({unmatched / max(1, len(funda)):.2%}) match no FF49 range -> dropped"
+    )
     funda = funda.dropna(subset=["ff49"]).sort_values("datadate")
 
     gv = funda.gvkey.values
@@ -838,15 +942,18 @@ def build_industry_map(funda_path, siccodes_path, gvkey_link_path, *,
     n_backfilled = 0
     for ym in months:
         m_start = np.datetime64(f"{ym}-01")
-        m_end = (pd.Timestamp(f"{ym}-01") + pd.DateOffset(months=1)
-                 - pd.Timedelta(days=1)).to_datetime64()
+        m_end = (
+            pd.Timestamp(f"{ym}-01") + pd.DateOffset(months=1) - pd.Timedelta(days=1)
+        ).to_datetime64()
         while ptr < len(dates) and dates[ptr] <= m_end:
             gv_latest[int(gv[ptr])] = int(ff49_v[ptr])
             ptr += 1
         alive = (l_start <= m_end) & (l_end >= m_start)
         df = pd.DataFrame({"ticker": l_tick[alive], "gvkey": l_gv[alive]})
         # Longest-overlap wins for mid-month ticker handoffs.
-        df["overlap"] = np.minimum(l_end[alive], m_end) - np.maximum(l_start[alive], m_start)
+        df["overlap"] = np.minimum(l_end[alive], m_end) - np.maximum(
+            l_start[alive], m_start
+        )
         df = df.sort_values("overlap", ascending=False).drop_duplicates("ticker")
         lab = df.gvkey.map(gv_latest)
         back = lab.isna() & df.gvkey.isin(gv_first)
@@ -864,29 +971,49 @@ def build_industry_map(funda_path, siccodes_path, gvkey_link_path, *,
 
 
 def industry_main(argv=None) -> int:
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--funda", default=os.environ.get("COMPUSTAT_FUNDA"),
-                   required=not os.environ.get("COMPUSTAT_FUNDA"))
-    p.add_argument("--siccodes", default=os.environ.get("FF49_SICCODES"),
-                   required=not os.environ.get("FF49_SICCODES"))
-    p.add_argument("--gvkey-link", default=os.environ.get("GVKEY_LINK"),
-                   required=not os.environ.get("GVKEY_LINK"))
-    p.add_argument("--out", default=os.environ.get("INDUSTRY_MAP"),
-                   required=not os.environ.get("INDUSTRY_MAP"))
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument(
+        "--funda",
+        default=os.environ.get("COMPUSTAT_FUNDA"),
+        required=not os.environ.get("COMPUSTAT_FUNDA"),
+    )
+    p.add_argument(
+        "--siccodes",
+        default=os.environ.get("FF49_SICCODES"),
+        required=not os.environ.get("FF49_SICCODES"),
+    )
+    p.add_argument(
+        "--gvkey-link",
+        default=os.environ.get("GVKEY_LINK"),
+        required=not os.environ.get("GVKEY_LINK"),
+    )
+    p.add_argument(
+        "--out",
+        default=os.environ.get("INDUSTRY_MAP"),
+        required=not os.environ.get("INDUSTRY_MAP"),
+    )
     p.add_argument("--first-month", default=FIRST_MONTH)
     p.add_argument("--last-month", default=LAST_MONTH)
     args = p.parse_args(argv)
-    out = build_industry_map(args.funda, args.siccodes, args.gvkey_link,
-                             first_month=args.first_month, last_month=args.last_month)
+    out = build_industry_map(
+        args.funda,
+        args.siccodes,
+        args.gvkey_link,
+        first_month=args.first_month,
+        last_month=args.last_month,
+    )
     path = Path(args.out)
     path.parent.mkdir(parents=True, exist_ok=True)
     out.to_parquet(path, index=False, compression="zstd")
     per_month = out.groupby("month").size()
-    print(f"wrote {len(out)} rows over {out.month.nunique()} months -> {path}\n"
-          f"  tickers/month min/med/max = "
-          f"{per_month.min()}/{int(per_month.median())}/{per_month.max()}\n"
-          f"  file size = {path.stat().st_size / 1048576:.1f} MB")
+    print(
+        f"wrote {len(out)} rows over {out.month.nunique()} months -> {path}\n"
+        f"  tickers/month min/med/max = "
+        f"{per_month.min()}/{int(per_month.median())}/{per_month.max()}\n"
+        f"  file size = {path.stat().st_size / 1048576:.1f} MB"
+    )
     return 0
 
 

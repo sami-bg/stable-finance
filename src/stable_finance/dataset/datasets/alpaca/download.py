@@ -71,9 +71,16 @@ class AlpacaClient:
     plan allows 200) and retried with backoff on 429 and 5xx responses.
     """
 
-    def __init__(self, key_id: str | None = None, secret: str | None = None, *,
-                 requests_per_minute: float = 190, max_retries: int = 6,
-                 data_url: str = DATA_URL, trading_urls: tuple[str, ...] = TRADING_URLS):
+    def __init__(
+        self,
+        key_id: str | None = None,
+        secret: str | None = None,
+        *,
+        requests_per_minute: float = 190,
+        max_retries: int = 6,
+        data_url: str = DATA_URL,
+        trading_urls: tuple[str, ...] = TRADING_URLS,
+    ):
         self.key_id = key_id or os.environ.get("APCA_API_KEY_ID")
         self.secret = secret or os.environ.get("APCA_API_SECRET_KEY")
         if not self.key_id or not self.secret:
@@ -85,10 +92,17 @@ class AlpacaClient:
         self._last = 0.0
 
     def get(self, url: str, params: dict) -> object:
-        query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
-        request = urllib.request.Request(f"{url}?{query}", headers={
-            "APCA-API-KEY-ID": self.key_id, "APCA-API-SECRET-KEY": self.secret,
-            "Accept": "application/json"})
+        query = urllib.parse.urlencode(
+            {k: v for k, v in params.items() if v is not None}
+        )
+        request = urllib.request.Request(
+            f"{url}?{query}",
+            headers={
+                "APCA-API-KEY-ID": self.key_id,
+                "APCA-API-SECRET-KEY": self.secret,
+                "Accept": "application/json",
+            },
+        )
         for attempt in range(self.max_retries + 1):
             wait = self._last + self.interval - time.monotonic()
             if wait > 0:
@@ -99,14 +113,16 @@ class AlpacaClient:
                     return json.loads(response.read())
             except urllib.error.HTTPError as error:
                 body = error.read().decode(errors="replace")[:300]
-                if (error.code == 429 or error.code >= 500) and attempt < self.max_retries:
+                if (
+                    error.code == 429 or error.code >= 500
+                ) and attempt < self.max_retries:
                     retry_after = error.headers.get("Retry-After")
-                    time.sleep(float(retry_after) if retry_after else 2.0 ** attempt)
+                    time.sleep(float(retry_after) if retry_after else 2.0**attempt)
                     continue
                 raise AlpacaError(f"HTTP {error.code} from {url}: {body}") from error
             except urllib.error.URLError as error:
                 if attempt < self.max_retries:
-                    time.sleep(2.0 ** attempt)
+                    time.sleep(2.0**attempt)
                     continue
                 raise AlpacaError(f"{url}: {error.reason}") from error
         raise AlpacaError(f"{url}: retries exhausted")
@@ -123,18 +139,37 @@ class AlpacaClient:
                 last = error
         raise last
 
-    def bars(self, tickers: list[str], *, start: str, end: str, timeframe: str,
-             feed: str, adjustment: str, asof: str | None) -> dict[str, list[dict]]:
+    def bars(
+        self,
+        tickers: list[str],
+        *,
+        start: str,
+        end: str,
+        timeframe: str,
+        feed: str,
+        adjustment: str,
+        asof: str | None,
+    ) -> dict[str, list[dict]]:
         """Every bar for ``tickers`` in ``[start, end]``, following pagination."""
         out: dict[str, list[dict]] = {}
         for i in range(0, len(tickers), SYMBOLS_PER_REQUEST):
             token = None
             while True:
-                page = self.get(f"{self.data_url}/v2/stocks/bars", {
-                    "symbols": ",".join(tickers[i:i + SYMBOLS_PER_REQUEST]),
-                    "timeframe": timeframe, "start": start, "end": end,
-                    "limit": PAGE_LIMIT, "adjustment": adjustment, "feed": feed,
-                    "asof": asof, "sort": "asc", "page_token": token})
+                page = self.get(
+                    f"{self.data_url}/v2/stocks/bars",
+                    {
+                        "symbols": ",".join(tickers[i : i + SYMBOLS_PER_REQUEST]),
+                        "timeframe": timeframe,
+                        "start": start,
+                        "end": end,
+                        "limit": PAGE_LIMIT,
+                        "adjustment": adjustment,
+                        "feed": feed,
+                        "asof": asof,
+                        "sort": "asc",
+                        "page_token": token,
+                    },
+                )
                 for ticker, rows in (page.get("bars") or {}).items():
                     out.setdefault(ticker, []).extend(rows)
                 token = page.get("next_page_token")
@@ -151,8 +186,9 @@ def _epoch(stamp: str) -> int:
     return int(dt.datetime.fromisoformat(stamp).timestamp())
 
 
-def day_arrays(bars: dict[str, list[dict]], *, session: tuple[int, int],
-               close: int, timeframe: str) -> dict[str, np.ndarray]:
+def day_arrays(
+    bars: dict[str, list[dict]], *, session: tuple[int, int], close: int, timeframe: str
+) -> dict[str, np.ndarray]:
     """Alpaca's bars for one day as the stored columns.
 
     Intraday bars are restamped at their end and kept only if they lie
@@ -171,8 +207,11 @@ def day_arrays(bars: dict[str, list[dict]], *, session: tuple[int, int],
             which.append(index)
             values.append([float(row.get(k, np.nan)) for k in ALPACA_KEYS])
     table = np.asarray(values, dtype=np.float64).reshape(-1, len(BAR_COLUMNS))
-    out = {"timestamp": np.asarray(stamps, dtype=np.int64),
-           "ticker": np.asarray(which, dtype=np.int32), "tickers": names}
+    out = {
+        "timestamp": np.asarray(stamps, dtype=np.int64),
+        "ticker": np.asarray(which, dtype=np.int32),
+        "tickers": names,
+    }
     out.update({c: table[:, j] for j, c in enumerate(BAR_COLUMNS)})
     return out
 
@@ -206,8 +245,14 @@ def load_snapshots(source: str | None, root: Path) -> list[tuple[str, tuple[str,
     return snapshots
 
 
-def resolve_asof(client: AlpacaClient, tickers: list[str], session: dict, *,
-                 feed: str, today: dt.date) -> dict[str, str | None]:
+def resolve_asof(
+    client: AlpacaClient,
+    tickers: list[str],
+    session: dict,
+    *,
+    feed: str,
+    today: dt.date,
+) -> dict[str, str | None]:
     """The date to resolve each symbol as of, where the session's own date finds nothing.
 
     The membership history sometimes names a firm by a ticker it took later
@@ -222,10 +267,17 @@ def resolve_asof(client: AlpacaClient, tickers: list[str], session: dict, *,
     """
     date = session["date"]
     open_ = session_epochs(date, session["open"], session["close"])[0]
-    probe = {"start": _rfc3339(open_), "end": _rfc3339(open_ + 3600 - 1),
-             "timeframe": "1Min", "feed": feed, "adjustment": "raw"}
+    probe = {
+        "start": _rfc3339(open_),
+        "end": _rfc3339(open_ + 3600 - 1),
+        "timeframe": "1Min",
+        "feed": feed,
+        "adjustment": "raw",
+    }
     missing = set(tickers) - set(client.bars(tickers, asof=date, **probe))
-    candidates = [f"{y}-01-01" for y in range(int(date[:4]) + 1, today.year + 1)] + [None]
+    candidates = [f"{y}-01-01" for y in range(int(date[:4]) + 1, today.year + 1)] + [
+        None
+    ]
     out: dict[str, str | None] = {}
     for when in candidates:
         if not missing:
@@ -236,12 +288,20 @@ def resolve_asof(client: AlpacaClient, tickers: list[str], session: dict, *,
     return out
 
 
-def download_month(client: AlpacaClient, root: str | Path, month: str, *,
-                   snapshots: list[tuple[str, tuple[str, ...]]],
-                   timeframe: str = "1Min", feed: str = "sip",
-                   adjustment: str = "split", extended_hours: bool = False,
-                   force: bool = False, today: dt.date | None = None,
-                   log=print) -> dict:
+def download_month(
+    client: AlpacaClient,
+    root: str | Path,
+    month: str,
+    *,
+    snapshots: list[tuple[str, tuple[str, ...]]],
+    timeframe: str = "1Min",
+    feed: str = "sip",
+    adjustment: str = "split",
+    extended_hours: bool = False,
+    force: bool = False,
+    today: dt.date | None = None,
+    log=print,
+) -> dict:
     """Fetch one month into ``<root>/YYYY/MM/`` and return its ``month.json``.
 
     A complete month with the same settings is left alone; one with other
@@ -252,8 +312,12 @@ def download_month(client: AlpacaClient, root: str | Path, month: str, *,
     if str(m) < FIRST_MONTH:
         raise ValueError(f"{m}: Alpaca's stock bars start at {FIRST_MONTH}")
     bar_seconds(timeframe)
-    settings = {"timeframe": timeframe, "feed": feed, "adjustment": adjustment,
-                "extended_hours": bool(extended_hours)}
+    settings = {
+        "timeframe": timeframe,
+        "feed": feed,
+        "adjustment": adjustment,
+        "extended_hours": bool(extended_hours),
+    }
     mdir = month_path(root, str(m))
     meta_path, settings_path = mdir / "month.json", mdir / "download.json"
     for path in (meta_path, settings_path):
@@ -261,9 +325,15 @@ def download_month(client: AlpacaClient, root: str | Path, month: str, *,
             stored = json.loads(path.read_text())
             stored = {k: stored.get(k) for k in settings}
             if stored != settings:
-                raise ValueError(f"{path} was downloaded with {stored}, not {settings}; "
-                                 "pass force=True (--force) to replace it")
-    if meta_path.is_file() and not force and json.loads(meta_path.read_text()).get("complete"):
+                raise ValueError(
+                    f"{path} was downloaded with {stored}, not {settings}; "
+                    "pass force=True (--force) to replace it"
+                )
+    if (
+        meta_path.is_file()
+        and not force
+        and json.loads(meta_path.read_text()).get("complete")
+    ):
         log(f"{m}: complete, skipping")
         return json.loads(meta_path.read_text())
     mdir.mkdir(parents=True, exist_ok=True)
@@ -274,17 +344,23 @@ def download_month(client: AlpacaClient, root: str | Path, month: str, *,
     today = today or dt.datetime.now(EASTERN_TIME).date()
     sessions = client.calendar(m.first_day.isoformat(), m.last_day.isoformat())
     open_days = [s for s in sessions if dt.date.fromisoformat(s["date"]) < today]
-    asof = (resolve_asof(client, tickers, open_days[0], feed=feed, today=today)
-            if open_days else {})
+    asof = (
+        resolve_asof(client, tickers, open_days[0], feed=feed, today=today)
+        if open_days
+        else {}
+    )
     if asof:
-        log(f"{m}: resolved as of a later date: "
-            + ", ".join(f"{t}@{a or 'today'}" for t, a in sorted(asof.items())))
+        log(
+            f"{m}: resolved as of a later date: "
+            + ", ".join(f"{t}@{a or 'today'}" for t, a in sorted(asof.items()))
+        )
     days, complete = [], len(open_days) == len(sessions)
     for s in open_days:
         date = s["date"]
         regular = session_epochs(date, s["open"], s["close"])
-        extended = session_epochs(date, s.get("session_open", "0400"),
-                                  s.get("session_close", "2000"))
+        extended = session_epochs(
+            date, s.get("session_open", "0400"), s.get("session_close", "2000")
+        )
         window = extended if extended_hours else regular
         path = mdir / f"{date}.npz"
         if force or not path.is_file():
@@ -298,47 +374,92 @@ def download_month(client: AlpacaClient, root: str | Path, month: str, *,
                 groups.setdefault(asof.get(t, date), []).append(t)
             bars = {}
             for when, group in groups.items():
-                bars.update(client.bars(group, start=start, end=end, timeframe=timeframe,
-                                        feed=feed, adjustment=adjustment, asof=when))
-            arrays = day_arrays(bars, session=window, close=regular[1], timeframe=timeframe)
+                bars.update(
+                    client.bars(
+                        group,
+                        start=start,
+                        end=end,
+                        timeframe=timeframe,
+                        feed=feed,
+                        adjustment=adjustment,
+                        asof=when,
+                    )
+                )
+            arrays = day_arrays(
+                bars, session=window, close=regular[1], timeframe=timeframe
+            )
             _write_atomic(path, arrays)
-            log(f"{date}: {len(arrays['timestamp']):,} bars, {len(arrays['tickers'])}"
-                f"/{len(tickers)} names, {time.monotonic() - t0:.0f}s")
+            log(
+                f"{date}: {len(arrays['timestamp']):,} bars, {len(arrays['tickers'])}"
+                f"/{len(tickers)} names, {time.monotonic() - t0:.0f}s"
+            )
         with np.load(path, allow_pickle=False) as z:
             rows, returned = len(z["timestamp"]), len(z["tickers"])
-        days.append({"date": date, "open": s["open"], "close": s["close"],
-                     "session_open": s.get("session_open"),
-                     "session_close": s.get("session_close"),
-                     "file": path.name, "rows": rows, "names": returned})
-    meta = {"month": str(m), **settings, "complete": complete,
-            "source": "alpaca", "symbols": tickers, "members": members,
-            "asof": asof, "days": days}
+        days.append(
+            {
+                "date": date,
+                "open": s["open"],
+                "close": s["close"],
+                "session_open": s.get("session_open"),
+                "session_close": s.get("session_close"),
+                "file": path.name,
+                "rows": rows,
+                "names": returned,
+            }
+        )
+    meta = {
+        "month": str(m),
+        **settings,
+        "complete": complete,
+        "source": "alpaca",
+        "symbols": tickers,
+        "members": members,
+        "asof": asof,
+        "days": days,
+    }
     meta_path.write_text(json.dumps(meta, indent=1))
-    log(f"{m}: {len(days)} days, {sum(d['rows'] for d in days):,} bars"
-        + ("" if complete else " (incomplete: month not over)"))
+    log(
+        f"{m}: {len(days)} days, {sum(d['rows'] for d in days):,} bars"
+        + ("" if complete else " (incomplete: month not over)")
+    )
     return meta
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("months", nargs="*", help="YYYY-MM months to fetch")
     parser.add_argument("--start", help="first month, YYYY-MM (with --end)")
     parser.add_argument("--end", help="last month, YYYY-MM")
-    parser.add_argument("--root", default=os.environ.get("ALPACA_DIR"),
-                        help="store root (default: $ALPACA_DIR)")
-    parser.add_argument("--timeframe", default="1Min", choices=["1Min", "5Min", "15Min",
-                                                                "30Min", "1Day"])
+    parser.add_argument(
+        "--root",
+        default=os.environ.get("ALPACA_DIR"),
+        help="store root (default: $ALPACA_DIR)",
+    )
+    parser.add_argument(
+        "--timeframe",
+        default="1Min",
+        choices=["1Min", "5Min", "15Min", "30Min", "1Day"],
+    )
     parser.add_argument("--feed", default="sip", choices=["sip", "iex"])
-    parser.add_argument("--adjustment", default="split",
-                        choices=["raw", "split", "dividend", "all"])
-    parser.add_argument("--extended-hours", action="store_true",
-                        help="keep pre- and post-market bars")
-    parser.add_argument("--constituents", default=None,
-                        help="S&P 500 component-history CSV (path or URL); "
-                             "default: the cached copy, else fja05680/sp500")
+    parser.add_argument(
+        "--adjustment", default="split", choices=["raw", "split", "dividend", "all"]
+    )
+    parser.add_argument(
+        "--extended-hours", action="store_true", help="keep pre- and post-market bars"
+    )
+    parser.add_argument(
+        "--constituents",
+        default=None,
+        help="S&P 500 component-history CSV (path or URL); "
+        "default: the cached copy, else fja05680/sp500",
+    )
     parser.add_argument("--requests-per-minute", type=float, default=190)
-    parser.add_argument("--force", action="store_true", help="re-download existing days")
+    parser.add_argument(
+        "--force", action="store_true", help="re-download existing days"
+    )
     args = parser.parse_args(argv)
     if not args.root:
         parser.error("--root (or $ALPACA_DIR) is required")
@@ -353,9 +474,17 @@ def main(argv=None) -> int:
     client = AlpacaClient(requests_per_minute=args.requests_per_minute)
     snapshots = load_snapshots(args.constituents, root)
     for month in sorted(set(months)):
-        download_month(client, root, month, snapshots=snapshots, timeframe=args.timeframe,
-                       feed=args.feed, adjustment=args.adjustment,
-                       extended_hours=args.extended_hours, force=args.force)
+        download_month(
+            client,
+            root,
+            month,
+            snapshots=snapshots,
+            timeframe=args.timeframe,
+            feed=args.feed,
+            adjustment=args.adjustment,
+            extended_hours=args.extended_hours,
+            force=args.force,
+        )
     return 0
 
 

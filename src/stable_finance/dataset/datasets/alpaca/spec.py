@@ -61,8 +61,13 @@ from stable_finance.dataset.schema import FeatureSchema
 BAR_COLUMNS = ("open", "high", "low", "close", "volume", "vwap", "n_trades")
 
 ALPACA_SCHEMA = FeatureSchema.from_roles(
-    open="open", high="high", low="low", close="close",
-    volume="volume", vwap="vwap", n_trades="n_trades",
+    open="open",
+    high="high",
+    low="low",
+    close="close",
+    volume="volume",
+    vwap="vwap",
+    n_trades="n_trades",
 )
 
 #: Alpaca's bar keys, in :data:`BAR_COLUMNS` order.
@@ -72,7 +77,11 @@ ALPACA_KEYS = ("o", "h", "l", "c", "v", "vw", "n")
 #: session). Each intraday length divides 09:30-16:00 evenly, so no bar
 #: straddles the open.
 TIMEFRAMES: dict[str, int | None] = {
-    "1Min": 60, "5Min": 300, "15Min": 900, "30Min": 1800, "1Day": None,
+    "1Min": 60,
+    "5Min": 300,
+    "15Min": 900,
+    "30Min": 1800,
+    "1Day": None,
 }
 
 #: The first month Alpaca's historical stock bars cover.
@@ -89,14 +98,18 @@ def default_root() -> str:
 
 def bar_seconds(timeframe: str) -> int | None:
     if timeframe not in TIMEFRAMES:
-        raise ValueError(f"timeframe {timeframe!r}; expected one of {sorted(TIMEFRAMES)}")
+        raise ValueError(
+            f"timeframe {timeframe!r}; expected one of {sorted(TIMEFRAMES)}"
+        )
     return TIMEFRAMES[timeframe]
 
 
 # ── membership ───────────────────────────────────────────────────────────────
 
-SP500_HISTORY_URL = ("https://raw.githubusercontent.com/fja05680/sp500/master/"
-                     "S%26P%20500%20Historical%20Components%20%26%20Changes%20(Updated).csv")
+SP500_HISTORY_URL = (
+    "https://raw.githubusercontent.com/fja05680/sp500/master/"
+    "S%26P%20500%20Historical%20Components%20%26%20Changes%20(Updated).csv"
+)
 
 _REUSED_SUFFIX = re.compile(r"-\d{6}$")
 
@@ -105,15 +118,21 @@ def parse_constituents(text: str) -> list[tuple[str, tuple[str, ...]]]:
     """``(date, tickers)`` snapshots from the component-history CSV, oldest first."""
     rows = []
     for row in csv.DictReader(io.StringIO(text)):
-        tickers = sorted({_REUSED_SUFFIX.sub("", t.strip())
-                          for t in row["tickers"].split(",") if t.strip()})
+        tickers = sorted(
+            {
+                _REUSED_SUFFIX.sub("", t.strip())
+                for t in row["tickers"].split(",")
+                if t.strip()
+            }
+        )
         rows.append((row["date"].strip(), tuple(tickers)))
     rows.sort()
     return rows
 
 
-def month_members(snapshots: list[tuple[str, tuple[str, ...]]],
-                  month: str) -> dict[str, list[str]]:
+def month_members(
+    snapshots: list[tuple[str, tuple[str, ...]]], month: str
+) -> dict[str, list[str]]:
     """The snapshots in force during ``month``, keyed by the date each took effect.
 
     The first key is the snapshot in force on the month's first day (dated
@@ -138,6 +157,7 @@ def members_on(members: dict[str, list[str]], date: str) -> list[str]:
 
 # ── store ────────────────────────────────────────────────────────────────────
 
+
 def month_path(root: str | Path, month: str) -> Path:
     m = Month.parse(month)
     return Path(root) / f"{m.year:04d}" / f"{m.month:02d}"
@@ -149,8 +169,11 @@ def session_epochs(date: str, hhmm_open: str, hhmm_close: str) -> tuple[int, int
 
     def at(hhmm: str) -> int:
         hhmm = hhmm.replace(":", "")
-        return int(day.replace(hour=int(hhmm[:2]), minute=int(hhmm[2:]),
-                               tzinfo=EASTERN_TIME).timestamp())
+        return int(
+            day.replace(
+                hour=int(hhmm[:2]), minute=int(hhmm[2:]), tzinfo=EASTERN_TIME
+            ).timestamp()
+        )
 
     return at(hhmm_open), at(hhmm_close)
 
@@ -162,8 +185,9 @@ def read_month_meta(root: str | Path, month: str) -> dict:
     return json.loads(path.read_text())
 
 
-def load_month(month: str, root: str | Path | None = None, *,
-               point_in_time: bool = False) -> dict[str, NDArray]:
+def load_month(
+    month: str, root: str | Path | None = None, *, point_in_time: bool = False
+) -> dict[str, NDArray]:
     """One month of bars as columns ready for ``evaluation_inputs``.
 
     Returns ``timestamp`` (int64 epoch seconds, bar end), ``ticker`` (str)
@@ -192,16 +216,24 @@ def load_month(month: str, root: str | Path | None = None, *,
             part = {k: v[keep] for k, v in part.items()}
         parts.append(part)
     if not parts:
-        return {"timestamp": np.empty(0, np.int64), "ticker": np.empty(0, str),
-                **{c: np.empty(0) for c in BAR_COLUMNS}}
+        return {
+            "timestamp": np.empty(0, np.int64),
+            "ticker": np.empty(0, str),
+            **{c: np.empty(0) for c in BAR_COLUMNS},
+        }
     frame = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     order = np.lexsort((frame["ticker"], frame["timestamp"]))
     return {k: v[order] for k, v in frame.items()}
 
 
-def decision_times(month: str, root: str | Path | None = None, step_seconds: int = 300, *,
-                   skip_open_seconds: int | None = None,
-                   stop_before_close_seconds: int = 0) -> NDArray[np.int64]:
+def decision_times(
+    month: str,
+    root: str | Path | None = None,
+    step_seconds: int = 300,
+    *,
+    skip_open_seconds: int | None = None,
+    stop_before_close_seconds: int = 0,
+) -> NDArray[np.int64]:
     """Decision timestamps on each regular session of the month, every ``step_seconds``.
 
     The first decision is ``skip_open_seconds`` after the open (default: one
@@ -209,13 +241,16 @@ def decision_times(month: str, root: str | Path | None = None, step_seconds: int
     ``stop_before_close_seconds`` before the close. Early closes come from
     Alpaca's calendar, stored with the month.
     """
-    meta = read_month_meta(resolve_root(root or default_root(), f"{month}-01", f"{month}-01"),
-                           month)
+    meta = read_month_meta(
+        resolve_root(root or default_root(), f"{month}-01", f"{month}-01"), month
+    )
     skip = step_seconds if skip_open_seconds is None else skip_open_seconds
     out: list[int] = []
     for day in meta["days"]:
         start, end = session_epochs(day["date"], day["open"], day["close"])
-        out.extend(range(start + skip, end - stop_before_close_seconds + 1, step_seconds))
+        out.extend(
+            range(start + skip, end - stop_before_close_seconds + 1, step_seconds)
+        )
     return np.asarray(out, dtype=np.int64)
 
 
