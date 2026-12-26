@@ -67,6 +67,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from stable_datasets.storage import Vocab
 
 from stable_finance.dataset.anchors import (
     ANCHOR_STEP,
@@ -1493,17 +1494,6 @@ _ROW_KEY_DTYPE = np.dtype(
 )
 
 
-def _encode_against(vocab: NDArray[np.str_], values: ArrayLike) -> NDArray[np.int32]:
-    """Encode strings against a sorted vocabulary; unseen strings map to ``-1``."""
-    arr = np.asarray(values, dtype=str)
-    if not len(arr) or not len(vocab):
-        return np.full(len(arr), -1, dtype=np.int32)
-    pos = np.searchsorted(vocab, arr)
-    safe = np.minimum(pos, len(vocab) - 1)
-    hit = (pos < len(vocab)) & (vocab[safe] == arr)
-    return np.where(hit, pos, -1).astype(np.int32)
-
-
 def _pack_row_keys(
     date_ids: NDArray[np.int32],
     anchors: NDArray[np.int64],
@@ -1680,8 +1670,8 @@ class MarketPanel:
         if not len(sorted_keys):
             return np.full(len(q_anchors), -1, dtype=np.int64)
 
-        q_d = _encode_against(date_vocab, dates)
-        q_t = _encode_against(ticker_vocab, tickers)
+        q_d = Vocab(date_vocab.tolist()).encode(dates).astype(np.int32, copy=False)
+        q_t = Vocab(ticker_vocab.tolist()).encode(tickers).astype(np.int32, copy=False)
         valid = (q_d >= 0) & (q_t >= 0)
         out = np.full(len(q_anchors), -1, dtype=np.int64)
         if not valid.any():

@@ -66,12 +66,14 @@ with WRDS access.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from stable_datasets.storage import LookupTable, Vocab
 
 from stable_finance.dataset.datasets.market1t.spec import (
     EASTERN_TIME,
@@ -266,6 +268,10 @@ def decision_dates(decisions: ArrayLike) -> NDArray[np.str_]:
     return calendar_dates(decisions, EASTERN_TIME)
 
 
+def _day_number(date: str) -> int:
+    return int(date[:4]) * 10_000 + int(date[5:7]) * 100 + int(date[8:10])
+
+
 class CostTable:
     """The table for some years, looked up by day and ticker under explicit rules.
 
@@ -280,6 +286,13 @@ class CostTable:
     A ticker the table does not list on a day gets the day's fill for its EFQ
     and NaN for anything in basis points (its spread is unknown). A day the
     table has no rows for is refused.
+
+    The rows are compiled once under an exclusive lock into a memory-mapped
+    lookup table that every process shares, and the object pickles by its path.
+    It lives under ``cache_dir`` (or ``LookupTable.shared``'s default shared
+    cache), keyed by the rules and the parquet files it was built from: a
+    rebuilt year or another ``cap`` or ``fill`` builds a new table, never a
+    stale read.
     """
 
     def __init__(
@@ -289,34 +302,95 @@ class CostTable:
         *,
         cap: float | None = EFQ_CAP,
         fill="median",
+        cache_dir: str | Path | None = None,
     ):
         _check_rules(cap, fill)
-        self.cap, self.fill = cap, fill
         years = sorted({int(y) for y in years})
         local = resolve_years(root, years)
-        self.days: dict[str, tuple] = {}
+        key_parts = [f"cap={cap!r}", f"fill={fill!r}"]
         for year in years:
-            frame = load_year(
-                year, local, columns=["date", "ticker", "quoted_bp", "efq_raw"]
-            )
-            for day, group in frame.groupby("date", sort=True):
-                tickers = group["ticker"].to_numpy().astype(str)
-                order = np.argsort(tickers, kind="stable")
-                quoted = group["quoted_bp"].to_numpy(np.float32)[order]
-                clipped = clip_ratio(group["efq_raw"].to_numpy(np.float32)[order], cap)
-                own = np.isfinite(clipped)
-                fill_value = day_fill(clipped[own], fill)
-                efq = np.where(own, clipped, fill_value).astype(np.float32)
-                self.days[str(day)] = (tickers[order], efq, own, quoted, fill_value)
+            path = year_file(local, year)
+            if not path.is_file():
+                raise FileNotFoundError(f"{path}: no cost table for {year}")
+            stat = path.stat()
+            key_parts.append(f"{path.resolve()}:{stat.st_mtime_ns}:{stat.st_size}")
 
-    def _lookup(self, date: str, tickers: ArrayLike):
-        if str(date) not in self.days:
-            raise KeyError(f"{date}: the cost table has no rows that day")
-        names, efq, own, quoted, fill_value = self.days[str(date)]
-        tickers = np.asarray(tickers).astype(str)
-        at = np.searchsorted(names, tickers).clip(max=max(len(names) - 1, 0))
-        hit = (names[at] == tickers) if len(names) else np.zeros(len(tickers), bool)
-        return at, hit, efq, own, quoted, fill_value
+        def _build(dest: Path) -> None:
+            names, days, values, fills = [], [], [], {}
+            for year in years:
+                frame = load_year(
+                    year, local, columns=["date", "ticker", "quoted_bp", "efq_raw"]
+                )
+                for day, group in frame.groupby("date", sort=True):
+                    clipped = clip_ratio(group["efq_raw"].to_numpy(np.float32), cap)
+                    own = np.isfinite(clipped)
+                    fill_value = day_fill(clipped[own], fill)
+                    fills[str(day)] = float(fill_value)
+                    names.append(group["ticker"].to_numpy().astype(str))
+                    days.append(
+                        np.full(len(group), _day_number(str(day)), dtype=np.int64)
+                    )
+                    values.append(
+                        np.column_stack(
+                            [
+                                np.where(own, clipped, fill_value),
+                                own,
+                                group["quoted_bp"].to_numpy(np.float32),
+                            ]
+                        ).astype(np.float32)
+                    )
+            tickers = np.concatenate(names) if names else np.empty(0, dtype=str)
+            vocab = Vocab(np.unique(tickers).tolist())
+            LookupTable.write(
+                dest,
+                vocab.encode(tickers),
+                np.concatenate(days) if days else np.empty(0, dtype=np.int64),
+                np.concatenate(values) if values else np.empty((0, 3), np.float32),
+                duplicate="first",
+                vocab=vocab,
+            )
+            meta = {"years": years, "cap": cap, "fill": fill, "day_fills": fills}
+            (dest / "cost_meta.json").write_text(json.dumps(meta))
+
+        owner = f"wrds_costs:{Path(local).resolve()}:{years}:cap={cap!r}:fill={fill!r}"
+        table = LookupTable.shared(
+            "|".join(key_parts), _build, base=cache_dir, owner=owner
+        )
+        self._load(table)
+
+    @classmethod
+    def open(cls, lookup_dir: str | Path) -> CostTable:
+        """The table compiled at ``lookup_dir`` (:attr:`lookup_dir` of the one that built it)."""
+        table = object.__new__(cls)
+        table._load(LookupTable.open(lookup_dir))
+        return table
+
+    def __reduce__(self):
+        return CostTable.open, (str(self.lookup_dir),)
+
+    def _load(self, table: LookupTable) -> None:
+        if table.vocab is None:
+            raise ValueError(f"{table.root}: cost lookup table has no vocabulary")
+        self.lookup_dir = Path(table.root)
+        self.table = table
+        self.vocab = table.vocab
+        meta = json.loads((self.lookup_dir / "cost_meta.json").read_text())
+        self.years = tuple(meta["years"])
+        self.cap, self.fill = meta["cap"], meta["fill"]
+        self._fills = {d: np.float32(v) for d, v in meta["day_fills"].items()}
+
+    def _lookup(self, days: list[str], tickers: ArrayLike):
+        """``(efq, own, quoted)``, each ``(day, ticker)``: float32, bool, float32."""
+        for day in days:
+            if day not in self._fills:
+                raise KeyError(f"{day}: the cost table has no rows that day")
+        ids = self.vocab.encode(np.asarray(tickers).astype(str))
+        keys = np.array([_day_number(day) for day in days], dtype=np.int64)
+        rows = self.table.lookup(ids[None, :], keys[:, None], fill_value=np.nan)
+        listed = np.isfinite(rows[..., 1])
+        fills = np.array([self._fills[day] for day in days], dtype=np.float32)
+        efq = np.where(listed, rows[..., 0], fills[:, None])
+        return efq, listed & (rows[..., 1] > 0), rows[..., 2]
 
     def efq(
         self, date: str, tickers: ArrayLike
@@ -326,13 +400,12 @@ class CostTable:
         ``own`` is False where the day's fill was charged: the ticker is not
         in the table that day, or its row has no usable ratio.
         """
-        at, hit, efq, own, _, fill_value = self._lookup(date, tickers)
-        return (np.where(hit, efq[at], fill_value).astype(np.float32), hit & own[at])
+        efq, own, _ = self._lookup([str(date)], tickers)
+        return efq[0], own[0]
 
     def quoted_bp(self, date: str, tickers: ArrayLike) -> NDArray[np.float64]:
         """Each ticker's session quoted spread in bp that day; NaN where not listed."""
-        at, hit, _, _, quoted, _ = self._lookup(date, tickers)
-        return np.where(hit, quoted[at].astype(np.float64), np.nan)
+        return self._lookup([str(date)], tickers)[2][0].astype(np.float64)
 
     def cost_bp(self, date: str, tickers: ArrayLike) -> NDArray[np.float64]:
         """Each ticker's ROUND-TRIP cost that day in bp of the price: ``efq x quoted_bp``.
@@ -351,19 +424,16 @@ class CostTable:
         ``field`` is ``"efq"``, ``"quoted_bp"`` or ``"cost_bp"``; ``decisions``
         are epoch seconds (or ``datetime64``), dated in New York.
         """
-        reader = {
-            "efq": lambda d, a: self.efq(d, a)[0],
-            "quoted_bp": self.quoted_bp,
-            "cost_bp": self.cost_bp,
-        }.get(field)
-        if reader is None:
+        if field not in ("efq", "quoted_bp", "cost_bp"):
             raise ValueError(f"field {field!r}; expected efq, quoted_bp or cost_bp")
-        dates = decision_dates(decisions)
-        assets = np.asarray(assets).astype(str)
-        out = np.full((len(dates), len(assets)), np.nan)
-        for day in np.unique(dates):
-            out[dates == day] = reader(day, assets)
-        return out
+        days, row = np.unique(decision_dates(decisions), return_inverse=True)
+        efq, _, quoted = self._lookup(days.tolist(), assets)
+        by_day = {
+            "efq": lambda: efq.astype(np.float64),
+            "quoted_bp": lambda: quoted.astype(np.float64),
+            "cost_bp": lambda: efq.astype(np.float64) * quoted.astype(np.float64),
+        }[field]()
+        return by_day[row]
 
 
 def with_stock_day_cost(market: MarketData, table: CostTable) -> MarketData:

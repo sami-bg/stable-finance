@@ -38,30 +38,40 @@ per-trade ``efq`` overrides the config's), plus the configuration's fees on
 each fill (``fee_bps``, ``fee_per_share`` at the decision's mid,
 ``sec_fee_rate`` on the sale). An entry that cannot fill is retried at the
 next decision the name quotes.
+A TAPE ON DISK. ``tape`` is a table of quotes, or a :class:`QuoteTape`
+written from one: sorted once, memory-mapped, and pickled by path, so many
+backtests or workers share it.
 """
 
 from __future__ import annotations
 
 import heapq
-import datetime as dt
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
-from zoneinfo import ZoneInfo
+from pathlib import Path
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from stable_datasets.storage import LookupTable, Vocab
 
 from stable_finance.dataset.anchors import TO_CLOSE
 from stable_finance.dataset.market import MarketData
 from stable_finance.evaluation.backtest import BacktestReport, run_backtest
 from stable_finance.evaluation.config import DEFAULT_BACKTEST, BacktestConfig
 from stable_finance.evaluation.execution import _efq_array, fee_cost, fill_path
-from stable_finance.evaluation.inputs import epoch_seconds
+from stable_finance.evaluation.inputs import calendar_dates, epoch_seconds
 from stable_finance.evaluation.portfolio.contract import PortfolioWeights
 from stable_finance.evaluation.returns.contract import ForwardReturns
 from stable_finance.evaluation.scoring.pnl import positions_from_fills
 
-__all__ = ["EventLedger", "EventResult", "Trades", "event_backtest", "event_inputs"]
+__all__ = [
+    "EventLedger",
+    "EventResult",
+    "QuoteTape",
+    "Trades",
+    "event_backtest",
+    "event_inputs",
+]
 
 
 @dataclass(frozen=True)
@@ -147,6 +157,64 @@ def _quoted(bid, ask):
     return np.isfinite(bid) & np.isfinite(ask) & (bid > 0) & (ask >= bid)
 
 
+class QuoteTape:
+    """Quotes by asset on disk, read as of a time, memory-mapped and pickled by path."""
+
+    def __init__(self, table: LookupTable) -> None:
+        if table.vocab is None:
+            raise ValueError(f"{table.root}: quote tape lookup table has no vocabulary")
+        self.root = Path(table.root)
+        self.table = table
+        self.vocab = table.vocab
+
+    @classmethod
+    def write(
+        cls,
+        out_dir: str | Path,
+        frame: Mapping,
+        *,
+        time: str = "timestamp",
+        asset: str = "ticker",
+        bid: str = "bid_price",
+        ask: str = "ask_price",
+        overwrite: bool = False,
+    ) -> QuoteTape:
+        """Sort ``frame``'s quotes into ``out_dir``; the last of two at one time is kept."""
+        names = np.asarray(frame[asset]).astype(str)
+        quotes = [np.asarray(frame[c], dtype=np.float64) for c in (bid, ask)]
+        vocab = Vocab(np.unique(names).tolist())
+        table = LookupTable.write(
+            out_dir,
+            vocab.encode(names),
+            epoch_seconds(frame[time]),
+            np.column_stack(quotes),
+            duplicate="last",
+            vocab=vocab,
+            overwrite=overwrite,
+        )
+        return cls(table)
+
+    @classmethod
+    def open(cls, path: str | Path) -> QuoteTape:
+        return cls(LookupTable.open(path))
+
+    def __reduce__(self):
+        return QuoteTape.open, (str(self.root),)
+
+    def asof(
+        self, name: str, times: ArrayLike
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """``(bid, ask)`` of ``name``'s last quote at or before each time, NaN before its first.
+
+        Both have the shape of ``times``.
+        """
+        gid = self.vocab.encode(str(name), missing=-1)
+        vals = self.table.lookup_asof(
+            gid, np.asarray(times, dtype=np.int64), fill_value=np.nan
+        )
+        return vals[..., 0], vals[..., 1]
+
+
 class _Tape:
     """Quotes by asset, read as of a time (the last at or before it)."""
 
@@ -185,19 +253,9 @@ def _slots(start: NDArray[np.int64], end: NDArray[np.int64]) -> NDArray[np.int64
     return slot
 
 
-def _days(decisions: NDArray[np.int64], timezone: str) -> NDArray[np.str_]:
-    zone = ZoneInfo(timezone)
-    return np.array(
-        [
-            dt.datetime.fromtimestamp(int(t), zone).strftime("%Y-%m-%d")
-            for t in decisions
-        ]
-    )
-
-
 def event_inputs(
     trades: Trades,
-    tape: Mapping,
+    tape: Mapping | QuoteTape,
     *,
     time: str = "timestamp",
     asset: str = "ticker",
@@ -217,7 +275,7 @@ def event_inputs(
     """
     if delay_seconds < 0:
         raise ValueError("delay_seconds must be non-negative")
-    reader = _Tape(tape, time, asset, bid, ask)
+    reader = tape if isinstance(tape, QuoteTape) else _Tape(tape, time, asset, bid, ask)
     auction = (
         np.isfinite(trades.exit_price)
         if trades.exit_price is not None
@@ -282,7 +340,7 @@ def event_inputs(
 
 def event_backtest(
     trades: Trades,
-    tape: Mapping,
+    tape: Mapping | QuoteTape,
     *,
     config: BacktestConfig = DEFAULT_BACKTEST,
     time: str = "timestamp",
@@ -312,7 +370,7 @@ def event_backtest(
         ask=ask,
         delay_seconds=delay_seconds,
     )
-    days = _days(weights.decisions, timezone)
+    days = calendar_dates(weights.decisions, timezone)
     report = run_backtest(
         weights,
         realized,
