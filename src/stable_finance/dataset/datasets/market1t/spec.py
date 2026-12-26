@@ -65,18 +65,38 @@ from stable_finance.dataset.schema import FeatureSchema
 
 MARKET_SCHEMA = FeatureSchema(
     columns=(
-        "bid_price", "vwap_all", "high", "low", "ask_price",
-        "bid_size", "ask_size", "volume", "n",
+        "bid_price",
+        "vwap_all",
+        "high",
+        "low",
+        "ask_price",
+        "bid_size",
+        "ask_size",
+        "volume",
+        "n",
     ),
-    forward_fill=frozenset({
-        "bid_price", "vwap_all", "high", "low", "ask_price",
-        "bid_size", "ask_size",
-    }),
+    forward_fill=frozenset(
+        {
+            "bid_price",
+            "vwap_all",
+            "high",
+            "low",
+            "ask_price",
+            "bid_size",
+            "ask_size",
+        }
+    ),
     zero_fill=frozenset({"volume", "n"}),
     aggregation=(
-        ("bid_price", "last"), ("vwap_all", "vwap"), ("high", "max"),
-        ("low", "min"), ("ask_price", "last"), ("bid_size", "last"),
-        ("ask_size", "last"), ("volume", "sum"), ("n", "sum"),
+        ("bid_price", "last"),
+        ("vwap_all", "vwap"),
+        ("high", "max"),
+        ("low", "min"),
+        ("ask_price", "last"),
+        ("bid_size", "last"),
+        ("ask_size", "last"),
+        ("volume", "sum"),
+        ("n", "sum"),
     ),
     normalization=(
         ("price", ("bid_price", "ask_price", "vwap_all", "high", "low"), False),
@@ -85,10 +105,15 @@ MARKET_SCHEMA = FeatureSchema(
         ("trade_count", ("n",), True),
     ),
     roles=(
-        ("bid_price", "bid_price"), ("ask_price", "ask_price"),
-        ("vwap", "vwap_all"), ("high", "high"), ("low", "low"),
-        ("bid_size", "bid_size"), ("ask_size", "ask_size"),
-        ("volume", "volume"), ("n_trades", "n"),
+        ("bid_price", "bid_price"),
+        ("ask_price", "ask_price"),
+        ("vwap", "vwap_all"),
+        ("high", "high"),
+        ("low", "low"),
+        ("bid_size", "bid_size"),
+        ("ask_size", "ask_size"),
+        ("volume", "volume"),
+        ("n_trades", "n"),
     ),
 )
 
@@ -154,12 +179,20 @@ def timeline_bounds_est(
     if extended_hours:
         open_hour, open_minute = _parse_hhmm(EXTENDED_OPEN_HHMM)
         close_hour += EXTENDED_POST_CLOSE_HOURS
-    start = int(
-        (localized + dt.timedelta(hours=open_hour, minutes=open_minute)).timestamp()
-    ) + 1
-    end = int(
-        (localized + dt.timedelta(hours=close_hour, minutes=close_minute)).timestamp()
-    ) + 1
+    start = (
+        int(
+            (localized + dt.timedelta(hours=open_hour, minutes=open_minute)).timestamp()
+        )
+        + 1
+    )
+    end = (
+        int(
+            (
+                localized + dt.timedelta(hours=close_hour, minutes=close_minute)
+            ).timestamp()
+        )
+        + 1
+    )
     return start, end
 
 
@@ -182,8 +215,9 @@ class Market1TCalendar:
     two functions were always the end-stamped one-second grid.
     """
 
-    def __init__(self, schedule: MarketSchedule | None = None, *,
-                 extended_hours: bool = False) -> None:
+    def __init__(
+        self, schedule: MarketSchedule | None = None, *, extended_hours: bool = False
+    ) -> None:
         self.schedule = schedule
         self.extended_hours = bool(extended_hours)
 
@@ -191,8 +225,9 @@ class Market1TCalendar:
         return self.schedule is None or not self.schedule.is_closed(date)
 
     def bounds(self, date: str) -> tuple[int, int]:
-        start, end = timeline_bounds_est(date, schedule=self.schedule,
-                                         extended_hours=self.extended_hours)
+        start, end = timeline_bounds_est(
+            date, schedule=self.schedule, extended_hours=self.extended_hours
+        )
         return start - 1, end - 1
 
     def origin(self, date: str) -> int:
@@ -202,9 +237,12 @@ class Market1TCalendar:
         return {"kind": "market1t"}
 
     def __eq__(self, other) -> bool:
-        return (isinstance(other, Market1TCalendar)
-                and self.extended_hours == other.extended_hours
-                and getattr(self.schedule, "csv_path", None) == getattr(other.schedule, "csv_path", None))
+        return (
+            isinstance(other, Market1TCalendar)
+            and self.extended_hours == other.extended_hours
+            and getattr(self.schedule, "csv_path", None)
+            == getattr(other.schedule, "csv_path", None)
+        )
 
     def __hash__(self) -> int:
         return hash((getattr(self.schedule, "csv_path", None), self.extended_hours))
@@ -216,15 +254,19 @@ class Market1TCalendar:
 
     def __repr__(self) -> str:
         path = self.schedule.csv_path if self.schedule is not None else None
-        return f"Market1TCalendar(schedule={path!r}, extended_hours={self.extended_hours})"
+        return (
+            f"Market1TCalendar(schedule={path!r}, extended_hours={self.extended_hours})"
+        )
 
 
 def _rebuild(path, extended_hours):
-    return Market1TCalendar(MarketSchedule(path) if path else None,
-                            extended_hours=extended_hours)
+    return Market1TCalendar(
+        MarketSchedule(path) if path else None, extended_hours=extended_hours
+    )
 
 
 # ── timeline ─────────────────────────────────────────────────────────────────
+
 
 # The calendar interface a timeline reads. Market1TCalendar implements it.
 class SessionCalendar(Protocol):
@@ -251,8 +293,10 @@ class Timeline:
 
     def __post_init__(self) -> None:
         if self.session_seconds is None:
-            object.__setattr__(self, "session_seconds", DEFAULT_ANCHOR_SPEC.session_seconds)
-        self.anchor_spec()                    # validates every duration
+            object.__setattr__(
+                self, "session_seconds", DEFAULT_ANCHOR_SPEC.session_seconds
+            )
+        self.anchor_spec()  # validates every duration
 
     # -- the calendar, on the row grid -----------------------------------------
 
@@ -280,19 +324,25 @@ class Timeline:
 
     def anchor_spec(self, window_seconds: int = RETURN_VWAP_WINDOW) -> AnchorSpec:
         """This clock with a label's measurement window, as an :class:`AnchorSpec`."""
-        return AnchorSpec(session_seconds=self.session_seconds, step_seconds=self.step_seconds,
-                          measurement_window_seconds=int(window_seconds),
-                          post_close_seconds=self.post_close_seconds,
-                          bar_seconds=self.bar_seconds)
+        return AnchorSpec(
+            session_seconds=self.session_seconds,
+            step_seconds=self.step_seconds,
+            measurement_window_seconds=int(window_seconds),
+            post_close_seconds=self.post_close_seconds,
+            bar_seconds=self.bar_seconds,
+        )
 
     # -- description -------------------------------------------------------------
 
     def to_dict(self) -> dict:
         to_dict = getattr(self.calendar, "to_dict", None)
-        return {"calendar": to_dict() if callable(to_dict) else None,
-                "bar_seconds": self.bar_seconds, "step_seconds": self.step_seconds,
-                "session_seconds": self.session_seconds,
-                "post_close_seconds": self.post_close_seconds}
+        return {
+            "calendar": to_dict() if callable(to_dict) else None,
+            "bar_seconds": self.bar_seconds,
+            "step_seconds": self.step_seconds,
+            "session_seconds": self.session_seconds,
+            "post_close_seconds": self.post_close_seconds,
+        }
 
     @classmethod
     def from_dict(cls, value: dict, *, calendar=None) -> "Timeline":
@@ -301,14 +351,17 @@ class Timeline:
         The calendar is recorded by kind only -- its holiday file is a path on
         the writer's machine -- so a reader passes its own to keep short days.
         """
-        return cls(calendar=calendar if calendar is not None else Market1TCalendar(),
-                   bar_seconds=int(value.get("bar_seconds", 1)),
-                   step_seconds=int(value.get("step_seconds", 300)),
-                   session_seconds=value.get("session_seconds"),
-                   post_close_seconds=int(value.get("post_close_seconds", 0)))
+        return cls(
+            calendar=calendar if calendar is not None else Market1TCalendar(),
+            bar_seconds=int(value.get("bar_seconds", 1)),
+            step_seconds=int(value.get("step_seconds", 300)),
+            session_seconds=value.get("session_seconds"),
+            post_close_seconds=int(value.get("post_close_seconds", 0)),
+        )
 
-    def check_day(self, date: str, *, rows: int, open_tod: int, origin: int,
-                  decisions) -> list[str]:
+    def check_day(
+        self, date: str, *, rows: int, open_tod: int, origin: int, decisions
+    ) -> list[str]:
         """What is inconsistent between a stored day and this clock (empty: nothing).
 
         A day is consistent when its date is a session, its rows are exactly
@@ -321,12 +374,16 @@ class Timeline:
             return [f"{date} is not a session on this timeline"]
         lo, hi = self.bounds(date)
         if rows != (hi - lo) // self.bar_seconds:
-            problems.append(f"{rows} rows, but the session has {(hi - lo) // self.bar_seconds} bars")
+            problems.append(
+                f"{rows} rows, but the session has {(hi - lo) // self.bar_seconds} bars"
+            )
         if origin != self.origin(date):
             problems.append(f"origin {origin}, but the clock's is {self.origin(date)}")
         if open_tod != lo - self.origin(date):
-            problems.append(f"first row {open_tod}s past the origin, but the session's "
-                            f"is {lo - self.origin(date)}s")
+            problems.append(
+                f"first row {open_tod}s past the origin, but the session's "
+                f"is {lo - self.origin(date)}s"
+            )
         expected = self.decisions()
         decisions = np.asarray(decisions, dtype=np.int64)
         if decisions.shape != expected.shape or (decisions != expected).any():
@@ -345,19 +402,28 @@ class Timeline:
         main store, say -- row for row and decision for decision.
         """
         if (self.bar_seconds, self.step_seconds, self.session_seconds) != (
-                other.bar_seconds, other.step_seconds, other.session_seconds):
+            other.bar_seconds,
+            other.step_seconds,
+            other.session_seconds,
+        ):
             return False
         for date in dates:
             if self.is_open(date) != other.is_open(date):
                 return False
-            if self.is_open(date) and (self.bounds(date) != other.bounds(date)
-                                       or self.origin(date) != other.origin(date)):
+            if self.is_open(date) and (
+                self.bounds(date) != other.bounds(date)
+                or self.origin(date) != other.origin(date)
+            ):
                 return False
         return True
 
 
-def market1t_timeline(schedule: MarketSchedule | str | None = None, *, extended_hours: bool = False,
-                      post_close_seconds: int = 0):
+def market1t_timeline(
+    schedule: MarketSchedule | str | None = None,
+    *,
+    extended_hours: bool = False,
+    post_close_seconds: int = 0,
+):
     """Market-1T's clock: the NYSE calendar, one-second bars, a decision every 5 minutes.
 
     ``schedule`` is the holiday file (or its path); without one every weekday
@@ -366,8 +432,10 @@ def market1t_timeline(schedule: MarketSchedule | str | None = None, *, extended_
     """
     if isinstance(schedule, (str, bytes)) or hasattr(schedule, "__fspath__"):
         schedule = MarketSchedule(schedule)
-    return Timeline(Market1TCalendar(schedule, extended_hours=extended_hours),
-                    post_close_seconds=post_close_seconds)
+    return Timeline(
+        Market1TCalendar(schedule, extended_hours=extended_hours),
+        post_close_seconds=post_close_seconds,
+    )
 
 
 def as_timeline(value=None, *, extended_hours: bool = False) -> Timeline:
@@ -379,14 +447,21 @@ def as_timeline(value=None, *, extended_hours: bool = False) -> Timeline:
     """
     if isinstance(value, Timeline):
         if extended_hours:
-            raise ValueError("extended_hours belongs to the calendar; build the timeline with it")
+            raise ValueError(
+                "extended_hours belongs to the calendar; build the timeline with it"
+            )
         return value
-    if value is None or isinstance(value, (MarketSchedule, str)) or hasattr(value, "__fspath__"):
+    if (
+        value is None
+        or isinstance(value, (MarketSchedule, str))
+        or hasattr(value, "__fspath__")
+    ):
         return market1t_timeline(value, extended_hours=extended_hours)
     raise TypeError(f"not a timeline or Market-1T schedule: {value!r}")
 
 
 # ── store locations ──────────────────────────────────────────────────────────
+
 
 @dataclass(frozen=True, order=True)
 class Month:
@@ -434,6 +509,7 @@ def next_month(value: Month | str) -> str:
 
 
 # ── periods ──────────────────────────────────────────────────────────────────
+
 
 def infer_period_frequency(dataset_root: str | Path) -> str:
     return "qtr" if "qtr" in Path(dataset_root).name else "mnth"
@@ -509,22 +585,27 @@ def is_hub(root: str | Path) -> bool:
 
 def parse_hub(spec: str) -> tuple[str, str, str | None, str]:
     """``hf://<type>s/<org>/<repo>[@rev]/<subdir>`` -> (repo_type, repo_id, revision, subdir)."""
-    parts = spec[len(HF_SCHEME):].strip("/").split("/")
+    parts = spec[len(HF_SCHEME) :].strip("/").split("/")
     if len(parts) < 3 or parts[0] not in ("datasets", "models"):
         raise ValueError(
-            f"{spec!r}: expected hf://datasets/<org>/<repo>[@revision]/<subdir>")
+            f"{spec!r}: expected hf://datasets/<org>/<repo>[@revision]/<subdir>"
+        )
     repo_type = parts[0][:-1]
     repo, _, revision = parts[2].partition("@")
     return repo_type, f"{parts[1]}/{repo}", revision or None, "/".join(parts[3:])
 
 
 def cache_root() -> Path:
-    return Path(os.environ.get("STABLE_FINANCE_CACHE",
-                               Path.home() / ".cache" / "stable-finance"))
+    return Path(
+        os.environ.get(
+            "STABLE_FINANCE_CACHE", Path.home() / ".cache" / "stable-finance"
+        )
+    )
 
 
-def resolve_root(root: str | Path, date_start: str | None = None,
-                 date_end: str | None = None) -> Path:
+def resolve_root(
+    root: str | Path, date_start: str | None = None, date_end: str | None = None
+) -> Path:
     """A local directory holding ``root``'s months in ``[date_start, date_end]``.
 
     A local ``root`` is returned as is -- nothing is checked or copied, so
@@ -537,7 +618,8 @@ def resolve_root(root: str | Path, date_start: str | None = None,
         from huggingface_hub import snapshot_download
     except ModuleNotFoundError as error:
         raise ModuleNotFoundError(
-            "Reading a store from the Hub requires `uv sync --extra hf`") from error
+            "Reading a store from the Hub requires `uv sync --extra hf`"
+        ) from error
 
     repo_type, repo_id, revision, subdir = parse_hub(str(root))
     prefix = f"{subdir}/" if subdir else ""
@@ -553,12 +635,18 @@ def resolve_root(root: str | Path, date_start: str | None = None,
     local = cache_root() / repo_id.replace("/", "--")
     if revision:
         local = local.with_name(f"{local.name}@{revision}")
-    snapshot_download(repo_id, repo_type=repo_type, revision=revision,
-                      allow_patterns=patterns, local_dir=local)
+    snapshot_download(
+        repo_id,
+        repo_type=repo_type,
+        revision=revision,
+        allow_patterns=patterns,
+        local_dir=local,
+    )
     return local / subdir if subdir else local
 
 
 # ── month directories ────────────────────────────────────────────────────────
+
 
 def month_dirs(root: Path, start: str, end: str) -> list[tuple[str, Path]]:
     """Months in range that actually hold samples.

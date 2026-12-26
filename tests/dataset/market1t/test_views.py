@@ -1,4 +1,5 @@
 """Sessions to model inputs: grid rebuild, views, panels, and training cells."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -34,7 +35,6 @@ from stable_finance.dataset.datasets.market1t.views import (
 )
 
 
-
 FFILL = list(range(7))
 
 
@@ -59,10 +59,12 @@ def test_empty_sparse_input_has_no_session():
 
 
 def test_sparse_rows_are_placed_filled_and_typed():
-    features = np.array([
-        [1, 2, 3, 4, 5, 6, 7, 8, 9],
-        [11, 12, 13, 14, 15, 16, 17, 18, 19],
-    ])
+    features = np.array(
+        [
+            [1, 2, 3, 4, 5, 6, 7, 8, 9],
+            [11, 12, 13, 14, 15, 16, 17, 18, 19],
+        ]
+    )
     seconds, dense = _grid([100, 105], features, trim=False, dtype=np.float32)
     np.testing.assert_array_equal(seconds, np.arange(100, 110, dtype=np.int32))
     assert dense.dtype == np.float32
@@ -72,10 +74,12 @@ def test_sparse_rows_are_placed_filled_and_typed():
 
 
 def test_last_preopen_row_only_seeds_forward_filled_columns():
-    features = np.array([
-        [1, 2, 3, 4, 5, 6, 7, 80, 90],
-        [11, 12, 13, 14, 15, 16, 17, 18, 19],
-    ])
+    features = np.array(
+        [
+            [1, 2, 3, 4, 5, 6, 7, 80, 90],
+            [11, 12, 13, 14, 15, 16, 17, 18, 19],
+        ]
+    )
     _, dense = _grid([99, 105], features, trim=False)
     np.testing.assert_array_equal(dense[0, :7], features[0, :7])
     np.testing.assert_array_equal(dense[0, 7:], 0.0)
@@ -91,11 +95,13 @@ def test_leading_missing_quotes_are_retained_or_trimmed_on_request():
 
 
 def test_postclose_observations_are_ignored():
-    features = np.array([
-        np.arange(9),
-        np.arange(9) + 10,
-        np.arange(9) + 20,
-    ])
+    features = np.array(
+        [
+            np.arange(9),
+            np.arange(9) + 10,
+            np.arange(9) + 20,
+        ]
+    )
     _, dense = _grid([99, 105, 111], features, trim=False)
     assert dense[0, 0] == features[0, 0]
     assert dense[5, 0] == features[1, 0]
@@ -104,13 +110,19 @@ def test_postclose_observations_are_ignored():
 
 def test_sparse_grid_preserves_the_existing_fill_contract():
     timestamps = np.array([99, 101, 103], dtype=np.int32)
-    features = np.array([
-        [9, 9, 9, 9, 10, 1, 1, 7, 1],
-        [10, 10, 10, 10, 11, 2, 2, 5, 1],
-        [12, 12, 12, 12, 13, 3, 3, 6, 1],
-    ], dtype=np.float32)
+    features = np.array(
+        [
+            [9, 9, 9, 9, 10, 1, 1, 7, 1],
+            [10, 10, 10, 10, 11, 2, 2, 5, 1],
+            [12, 12, 12, 12, 13, 3, 3, 6, 1],
+        ],
+        dtype=np.float32,
+    )
     seconds, dense = sparse_to_dense_grid(
-        timestamps, features, 100, 105,
+        timestamps,
+        features,
+        100,
+        105,
         MARKET_SCHEMA.forward_fill_indices,
         MARKET_SCHEMA.zero_fill_indices,
         trim_leading_nan=False,
@@ -172,11 +184,14 @@ def test_view_metadata_keeps_window_facts_out_of_series_columns():
 
 
 def test_aggregation_matches_quote_trade_semantics():
-    values = np.array([
-        [10, 10, 11, 9, 12, 3, 4, 1, 1],
-        [11, 20, 13, 8, 13, 5, 6, 3, 2],
-        [20, 30, 21, 19, 22, 7, 8, 2, 3],
-    ], dtype=np.float32)
+    values = np.array(
+        [
+            [10, 10, 11, 9, 12, 3, 4, 1, 1],
+            [11, 20, 13, 8, 13, 5, 6, 3, 2],
+            [20, 30, 21, 19, 22, 7, 8, 2, 3],
+        ],
+        dtype=np.float32,
+    )
     result = aggregate(values, 2)
     assert result is not None
     np.testing.assert_allclose(result[0], [11, 17.5, 13, 8, 13, 5, 6, 4, 3])
@@ -194,7 +209,10 @@ def test_normalization_uses_the_established_feature_groups():
 def test_session_can_be_materialized_at_minute_resolution():
     features = np.tile(np.arange(1, 10, dtype=np.float64), (120, 1))
     session = MarketSession(
-        "ABC", "2023-01-03", np.arange(120), features,
+        "ABC",
+        "2023-01-03",
+        np.arange(120),
+        features,
     )
     minute = resample_session(session, 60)
     assert minute.bar_seconds == 60
@@ -216,13 +234,18 @@ def _session():
     values[:, 7:] = 10
     start = standard_open_est("2023-01-03")
     return MarketSession(
-        "A", "2023-01-03", np.arange(start, start + n), values,
+        "A",
+        "2023-01-03",
+        np.arange(start, start + n),
+        values,
     )
 
 
 def test_panel_keeps_metadata_separate_from_view_columns():
     rows = build_session_panel(
-        _session(), [150], _IdentityStats(),
+        _session(),
+        [150],
+        _IdentityStats(),
         view_spec=ViewSpec(sequence_length=4, aggregation_seconds=(1, 1)),
         target_types=("return",),
         horizons=(10,),
@@ -253,7 +276,9 @@ def test_panel_carries_the_natural_unit_quote_at_the_decision():
     """
     session = _session()
     rows = build_session_panel(
-        session, [150], _IdentityStats(),
+        session,
+        [150],
+        _IdentityStats(),
         view_spec=ViewSpec(sequence_length=4, aggregation_seconds=(1, 1)),
         target_types=("return",),
         horizons=(10,),
@@ -286,11 +311,16 @@ def test_quote_columns_follow_the_session_schema_rather_than_a_constant():
     )
     original = _session()
     session = MarketSession(
-        original.ticker, original.date, original.timestamps,
-        original.features[:, ::-1].copy(), schema,
+        original.ticker,
+        original.date,
+        original.timestamps,
+        original.features[:, ::-1].copy(),
+        schema,
     )
     rows = build_session_panel(
-        session, [150], _IdentityStats(),
+        session,
+        [150],
+        _IdentityStats(),
         view_spec=ViewSpec(sequence_length=4, aggregation_seconds=(1, 1)),
         target_types=("return",),
         horizons=(10,),
@@ -307,7 +337,7 @@ def test_quote_columns_follow_the_session_schema_rather_than_a_constant():
     ]
 
 
-DATE = "2024-03-05"          # a Tuesday
+DATE = "2024-03-05"  # a Tuesday
 
 
 def _univariate_rows(n=600, seed=0):
@@ -317,11 +347,21 @@ def _univariate_rows(n=600, seed=0):
 
 def test_panel_from_a_univariate_session_has_no_quote():
     start = standard_open_est(DATE)
-    session = MarketSession("A", DATE, np.arange(start, start + 400), _univariate_rows(400),
-                            FeatureSchema.univariate())
-    rows = build_session_panel(session, [150], _IdentityStats(),
-                               view_spec=ViewSpec(sequence_length=4, aggregation_seconds=(1, 1)),
-                               target_types=("return",), horizons=(10,))
+    session = MarketSession(
+        "A",
+        DATE,
+        np.arange(start, start + 400),
+        _univariate_rows(400),
+        FeatureSchema.univariate(),
+    )
+    rows = build_session_panel(
+        session,
+        [150],
+        _IdentityStats(),
+        view_spec=ViewSpec(sequence_length=4, aggregation_seconds=(1, 1)),
+        target_types=("return",),
+        horizons=(10,),
+    )
     assert rows and rows[0].quote is None and rows[0].view.shape == (4, 1)
 
 
@@ -333,7 +373,8 @@ def _cell_grid(rng, n=5, rows=SESSION_LEN):
         vol = rng.poisson(20, rows) * (rng.random(rows) < 0.5)
         g[i, :, 7], g[i, :, 8] = vol, np.minimum(vol, 2)
         g[i, :, 1] = np.where(vol > 0, mid, np.nan)
-        idx = np.arange(rows); src = np.where(vol > 0, idx, 0)
+        idx = np.arange(rows)
+        src = np.where(vol > 0, idx, 0)
         np.maximum.accumulate(src, out=src)
         g[i, :, 1] = np.where(np.isnan(g[i, src, 1]), mid, g[i, src, 1])
         g[i, :, 2], g[i, :, 3] = mid + 0.02, mid - 0.02
@@ -348,12 +389,15 @@ def test_aggregate_cell_matches_the_per_view_aggregate(factor, use_torch):
         pytest.importorskip("torch")
     rng = np.random.default_rng(0)
     g = _cell_grid(rng, n=4, rows=factor * 256)
-    g[1, 10:40, 7] = 0            # an empty bucket: vwap NaN, sums zero
-    stacked = aggregate_cell(np.ascontiguousarray(g.transpose(0, 2, 1)), factor,
-                             use_torch=use_torch)
+    g[1, 10:40, 7] = 0  # an empty bucket: vwap NaN, sums zero
+    stacked = aggregate_cell(
+        np.ascontiguousarray(g.transpose(0, 2, 1)), factor, use_torch=use_torch
+    )
     for k in range(4):
         single = aggregate(g[k].astype(np.float64), factor)
-        np.testing.assert_allclose(stacked[k].T, single, rtol=1e-9, atol=0, equal_nan=True)
+        np.testing.assert_allclose(
+            stacked[k].T, single, rtol=1e-9, atol=0, equal_nan=True
+        )
 
 
 def test_build_cell_views_matches_the_per_view_pipeline():
@@ -364,14 +408,16 @@ def test_build_cell_views_matches_the_per_view_pipeline():
     draw = draw_cell(np.random.RandomState(5), geometry, SESSION_LEN, 0)
     idx = np.array([4, 0, 2])
     # Zero-volume stretches at the window start exercise the prior lookup.
-    grid_rows[idx, draw.start_row:draw.start_row + 40, 7] = 0
-    grid_rows[idx, draw.start_row:draw.start_row + 40, 1] = np.nan
-    grid = np.ascontiguousarray(grid_rows.transpose(0, 2, 1))     # (N, C, rows)
+    grid_rows[idx, draw.start_row : draw.start_row + 40, 7] = 0
+    grid_rows[idx, draw.start_row : draw.start_row + 40, 1] = np.nan
+    grid = np.ascontiguousarray(grid_rows.transpose(0, 2, 1))  # (N, C, rows)
     views, stats = build_cell_views(grid, idx, draw, groups=groups)
     assert views.shape == (3, 9, 256) and stats.shape == (3, len(groups), 2)
     for k, i in enumerate(idx):
         f = grid_rows[i].astype(np.float64)
-        v = aggregate(f[draw.start_row:draw.start_row + draw.window], draw.aggregation)
+        v = aggregate(
+            f[draw.start_row : draw.start_row + draw.window], draw.aggregation
+        )
         ffill_vwap(v, prior_vwap(f, draw.start_row))
         s = []
         normalize(v, groups, stats_out=s)
@@ -381,7 +427,9 @@ def test_build_cell_views_matches_the_per_view_pipeline():
 
 
 def test_the_draw_is_the_panels_draw():
-    geometry = CellGeometry(sequence_length=2048, scale_range=(0.5, 1.0), slack_seconds=960)
+    geometry = CellGeometry(
+        sequence_length=2048, scale_range=(0.5, 1.0), slack_seconds=960
+    )
     first, last, a_lo, a_hi = anchor_band(geometry, SESSION_LEN, 0)
     assert (first, a_lo, a_hi) == (12300, 6, 11) and last == SESSION_LEN - 1 - 960
     rng = np.random.RandomState(0)
@@ -390,8 +438,10 @@ def test_the_draw_is_the_panels_draw():
     anchors = np.array([d.anchor_tod for d in draws])
     assert anchors.min() == 12300 and anchors.max() == 22200
     assert all(d.anchor_tod % 300 == 0 for d in draws)
-    assert all(d.window == d.aggregation * 2048 and d.start_row == d.anchor_tod - d.window + 1
-               for d in draws)
+    assert all(
+        d.window == d.aggregation * 2048 and d.start_row == d.anchor_tod - d.window + 1
+        for d in draws
+    )
     # 11 s/token needs the last 15 minutes the slack reserves.
     assert max(d.aggregation for d in draws) == 10
     lo, hi = anchors.min(), anchors.max()
@@ -400,4 +450,6 @@ def test_the_draw_is_the_panels_draw():
     # A half day at a late open shifts the band and the resolution together.
     first, last, a_lo, a_hi = anchor_band(CellGeometry(), 12_600, 0)
     assert (a_lo, a_hi, first, last) == (3, 6, 6300, 12_599)
-    assert CellGeometry.slack_for([900]) == 960 and CellGeometry.slack_for([300, 900]) == 0
+    assert (
+        CellGeometry.slack_for([900]) == 960 and CellGeometry.slack_for([300, 900]) == 0
+    )

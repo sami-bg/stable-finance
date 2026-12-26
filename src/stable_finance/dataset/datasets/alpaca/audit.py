@@ -48,13 +48,20 @@ def _month_files(root: Path, months: list[str] | None) -> list[Path]:
     found = sorted(root.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]/month.json"))
     if months:
         wanted = {m.replace("-", "/") for m in months}
-        found = [f for f in found if f"{f.parent.parent.name}/{f.parent.name}" in wanted]
+        found = [
+            f for f in found if f"{f.parent.parent.name}/{f.parent.name}" in wanted
+        ]
     return found
 
 
-def audit(client: AlpacaClient, root: str | Path, *, months: list[str] | None = None,
-          tolerance: float = 0.05,
-          log: Callable[..., None] = print) -> dict[str, list[tuple[str, float]]]:
+def audit(
+    client: AlpacaClient,
+    root: str | Path,
+    *,
+    months: list[str] | None = None,
+    tolerance: float = 0.05,
+    log: Callable[..., None] = print,
+) -> dict[str, list[tuple[str, float]]]:
     """``{ticker: [(date, stored / daily close), ...]}`` for every disagreement."""
     root = Path(root)
     bad: dict[str, list[tuple[str, float]]] = {}
@@ -69,9 +76,15 @@ def audit(client: AlpacaClient, root: str | Path, *, months: list[str] | None = 
             groups.setdefault(meta["asof"].get(t, first), []).append(t)
         daily = {}
         for asof, group in groups.items():
-            for t, rows in client.bars(group, start=first, end=last, timeframe="1Day",
-                                       feed=meta["feed"], adjustment=meta["adjustment"],
-                                       asof=asof).items():
+            for t, rows in client.bars(
+                group,
+                start=first,
+                end=last,
+                timeframe="1Day",
+                feed=meta["feed"],
+                adjustment=meta["adjustment"],
+                asof=asof,
+            ).items():
                 for r in rows:
                     daily[(t, r["t"][:10])] = r["c"]
         for day in meta["days"]:
@@ -89,16 +102,24 @@ def audit(client: AlpacaClient, root: str | Path, *, months: list[str] | None = 
                 ratio = close[e] / ref
                 if abs(np.log(ratio)) > np.log1p(tolerance):
                     bad.setdefault(str(names[ticker[e]]), []).append(
-                        (day["date"], round(float(ratio), 4)))
+                        (day["date"], round(float(ratio), 4))
+                    )
         log(f"{meta['month']}: {len(bad)} names flagged so far")
-    (root / AUDIT_FILE).write_text(json.dumps({"checked": checked, "tolerance": tolerance,
-                                               "bad": bad}, indent=0))
+    (root / AUDIT_FILE).write_text(
+        json.dumps({"checked": checked, "tolerance": tolerance, "bad": bad}, indent=0)
+    )
     log(f"checked {checked:,} (name, day) closes; {len(bad)} names flagged")
     return bad
 
 
-def repair(client: AlpacaClient, root: str | Path, bad: dict[str, list[tuple[str, float]]],
-           tickers: list[str], *, log: Callable[..., None] = print) -> int:
+def repair(
+    client: AlpacaClient,
+    root: str | Path,
+    bad: dict[str, list[tuple[str, float]]],
+    tickers: list[str],
+    *,
+    log: Callable[..., None] = print,
+) -> int:
     """Re-fetch ``tickers`` on the days ``bad`` flags them and splice them in; returns days."""
     root = Path(root)
     by_day: dict[str, list[str]] = {}
@@ -116,11 +137,20 @@ def repair(client: AlpacaClient, root: str | Path, bad: dict[str, list[tuple[str
             window = session_epochs(date, entry["session_open"], entry["session_close"])
         fresh = {}
         for t in names:
-            fresh.update(client.bars([t], start=_rfc3339(window[0]), end=_rfc3339(window[1] - 1),
-                                     timeframe=meta["timeframe"], feed=meta["feed"],
-                                     adjustment=meta["adjustment"],
-                                     asof=meta["asof"].get(t, date)))
-        new = day_arrays(fresh, session=window, close=regular[1], timeframe=meta["timeframe"])
+            fresh.update(
+                client.bars(
+                    [t],
+                    start=_rfc3339(window[0]),
+                    end=_rfc3339(window[1] - 1),
+                    timeframe=meta["timeframe"],
+                    feed=meta["feed"],
+                    adjustment=meta["adjustment"],
+                    asof=meta["asof"].get(t, date),
+                )
+            )
+        new = day_arrays(
+            fresh, session=window, close=regular[1], timeframe=meta["timeframe"]
+        )
         with np.load(mdir / entry["file"], allow_pickle=False) as z:
             old = {k: z[k] for k in z.files}
         old_names = old["tickers"][old["ticker"]]
@@ -141,14 +171,24 @@ def repair(client: AlpacaClient, root: str | Path, bad: dict[str, list[tuple[str
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("months", nargs="*", help="YYYY-MM months to check (default: all)")
-    parser.add_argument("--root", default=os.environ.get("ALPACA_DIR"),
-                        help="store root (default: $ALPACA_DIR)")
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "months", nargs="*", help="YYYY-MM months to check (default: all)"
+    )
+    parser.add_argument(
+        "--root",
+        default=os.environ.get("ALPACA_DIR"),
+        help="store root (default: $ALPACA_DIR)",
+    )
     parser.add_argument("--tolerance", type=float, default=0.05)
-    parser.add_argument("--repair", action="store_true",
-                        help="re-fetch names flagged on at least --min-days days")
+    parser.add_argument(
+        "--repair",
+        action="store_true",
+        help="re-fetch names flagged on at least --min-days days",
+    )
     parser.add_argument("--min-days", type=int, default=5)
     parser.add_argument("--requests-per-minute", type=float, default=190)
     args = parser.parse_args(argv)
@@ -157,14 +197,18 @@ def main(argv=None) -> int:
     client = AlpacaClient(requests_per_minute=args.requests_per_minute)
     bad = audit(client, args.root, months=args.months or None, tolerance=args.tolerance)
     for t, days in sorted(bad.items(), key=lambda kv: -len(kv[1])):
-        print(f"  {t:6s} {len(days):5d} days  {days[0][0]} .. {days[-1][0]}  "
-              f"ratios {sorted({r for _, r in days})[:4]}")
+        print(
+            f"  {t:6s} {len(days):5d} days  {days[0][0]} .. {days[-1][0]}  "
+            f"ratios {sorted({r for _, r in days})[:4]}"
+        )
     if args.repair:
         targets = sorted(t for t, days in bad.items() if len(days) >= args.min_days)
         if targets:
             n = repair(client, args.root, bad, targets)
             print(f"repaired {', '.join(targets)} on {n} days; re-checking")
-            audit(client, args.root, months=args.months or None, tolerance=args.tolerance)
+            audit(
+                client, args.root, months=args.months or None, tolerance=args.tolerance
+            )
         else:
             print("nothing to repair")
     return 0

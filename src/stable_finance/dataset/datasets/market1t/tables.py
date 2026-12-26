@@ -104,21 +104,18 @@ class AnchorTargetStats:
             self.mu = data["mu"]
             self.sigma = data["sigma"]
             self.count = data["count"]
-            self.quantiles = (
-                data["quantiles"] if "quantiles" in data.files else None
-            )
+            self.quantiles = data["quantiles"] if "quantiles" in data.files else None
             self.quantile_levels = (
-                data["quantile_levels"]
-                if "quantile_levels" in data.files
-                else None
+                data["quantile_levels"] if "quantile_levels" in data.files else None
             )
             self.sorted_values = (
                 data["sorted_values"] if "sorted_values" in data.files else None
             )
             # Tables written before these were recorded measured over the
             # standard one-minute window at the schema's default price.
-            self.window_seconds = (int(data["window_seconds"])
-                                   if "window_seconds" in data.files else 60)
+            self.window_seconds = (
+                int(data["window_seconds"]) if "window_seconds" in data.files else 60
+            )
             self.price = (str(data["price"]) or None) if "price" in data.files else None
         self._reindex()
 
@@ -189,7 +186,12 @@ class AnchorTargetStats:
         return raw, (di, ai, ti, hi, shape)
 
     def transform(
-        self, raw: np.ndarray, date: str, anchor: int, types, horizons,
+        self,
+        raw: np.ndarray,
+        date: str,
+        anchor: int,
+        types,
+        horizons,
     ) -> CrossSectionalTargetBundle:
         """Return raw, z-score, uniform-rank, and Gaussian-rank metadata."""
         raw_array = np.asarray(raw, dtype=np.float64)
@@ -209,9 +211,9 @@ class AnchorTargetStats:
         sigma = self.sigma[di, ai][np.ix_(ti, hi)]
         with np.errstate(invalid="ignore", divide="ignore"):
             result = (raw.reshape(shape) - mu) / sigma
-        return np.where(
-            np.isfinite(sigma) & (sigma > 0), result, np.nan
-        ).reshape(raw.shape)
+        return np.where(np.isfinite(sigma) & (sigma > 0), result, np.nan).reshape(
+            raw.shape
+        )
 
     def uniform_score(self, raw, date, anchor, types, horizons) -> np.ndarray:
         """Return exact ``rankdata(y_cell) / (n_cell + 1)`` values."""
@@ -275,9 +277,7 @@ class AnchorTargetStats:
         n = int(ok.sum())
         mu = self.mu[di[ok], ai[ok]][:, ti][:, :, hi].reshape(n, -1)
         sigma = self.sigma[di[ok], ai[ok]][:, ti][:, :, hi].reshape(n, -1)
-        out[ok] = np.where(
-            np.isfinite(sigma) & (sigma > 0), z[ok] * sigma + mu, np.nan
-        )
+        out[ok] = np.where(np.isfinite(sigma) & (sigma > 0), z[ok] * sigma + mu, np.nan)
         return out
 
 
@@ -331,23 +331,21 @@ def build_cross_section_metadata(
     if not include_quantiles and not include_sorted:
         return result
     if samples_by_decision is None:
-        raise ValueError(
-            "samples_by_decision is required for rank or uniform metadata"
-        )
-    samples = [np.asarray(values, dtype=np.float32)
-               for values in samples_by_decision]
+        raise ValueError("samples_by_decision is required for rank or uniform metadata")
+    samples = [np.asarray(values, dtype=np.float32) for values in samples_by_decision]
     if len(samples) != len(counts):
         raise ValueError("samples_by_decision must align with the decision axis")
     cell_shape = counts.shape[1:]
     width = max((len(values) for values in samples), default=0)
     quantiles = (
-        np.full((len(samples), *cell_shape, len(levels)), np.nan,
-                dtype=np.float32)
-        if include_quantiles else None
+        np.full((len(samples), *cell_shape, len(levels)), np.nan, dtype=np.float32)
+        if include_quantiles
+        else None
     )
     sorted_values = (
         np.full((len(samples), *cell_shape, width), np.nan, dtype=np.float32)
-        if include_sorted else None
+        if include_sorted
+        else None
     )
     for index, values in enumerate(samples):
         expected = (len(values), *cell_shape)
@@ -362,7 +360,7 @@ def build_cross_section_metadata(
                     np.nanquantile(values, levels, axis=0), 0, -1
                 ).astype(np.float32)
         if include_sorted:
-            sorted_values[index, ..., :len(values)] = np.moveaxis(
+            sorted_values[index, ..., : len(values)] = np.moveaxis(
                 np.sort(values, axis=0), 0, -1
             )
     if include_quantiles:
@@ -377,33 +375,62 @@ def _normal_ppf(u: float) -> float:
     """Inverse standard-normal CDF (Acklam), avoiding a SciPy dependency."""
     import math
 
-    a = [-39.69683028665376, 220.9460984245205, -275.9285104469687,
-         138.3577518672690, -30.66479806614716, 2.506628277459239]
-    b = [-54.47609879822406, 161.5858368580409, -155.6989798598866,
-         66.80131188771972, -13.28068155288572]
-    c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838,
-         -2.549732539343734, 4.374664141464968, 2.938163982698783]
-    d = [0.007784695709041462, 0.3224671290700398,
-         2.445134137142996, 3.754408661907416]
+    a = [
+        -39.69683028665376,
+        220.9460984245205,
+        -275.9285104469687,
+        138.3577518672690,
+        -30.66479806614716,
+        2.506628277459239,
+    ]
+    b = [
+        -54.47609879822406,
+        161.5858368580409,
+        -155.6989798598866,
+        66.80131188771972,
+        -13.28068155288572,
+    ]
+    c = [
+        -0.007784894002430293,
+        -0.3223964580411365,
+        -2.400758277161838,
+        -2.549732539343734,
+        4.374664141464968,
+        2.938163982698783,
+    ]
+    d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416]
     if u < 0.02425:
         q = math.sqrt(-2 * math.log(u))
-        return (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) / \
-               ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1)
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1
+        )
     if u > 0.97575:
         q = math.sqrt(-2 * math.log(1 - u))
-        return -(((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) / \
-                ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1)
+        return -(
+            ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]
+        ) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
     q, r = u - 0.5, (u - 0.5) ** 2
-    return (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5])*q / \
-           (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1)
+    return (
+        (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5])
+        * q
+        / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
+    )
 
 
 # ── building tables ──────────────────────────────────────────────────────────
 
-def _shard_partial(month_dir: str, shard_meta: dict, timeline,
-                   target_types: tuple[str, ...], horizons: tuple[int, ...],
-                   keep_samples: bool, schema=None, spec=None,
-                   price: str | None = None):
+
+def _shard_partial(
+    month_dir: str,
+    shard_meta: dict,
+    timeline,
+    target_types: tuple[str, ...],
+    horizons: tuple[int, ...],
+    keep_samples: bool,
+    schema=None,
+    spec=None,
+    price: str | None = None,
+):
     """Fold one shard's ticker-days into per-date moment arrays.
 
     Returns ``{date: (sums, sqs, cnts)}``, each (A, T, H). Runs in a worker
@@ -424,16 +451,37 @@ def _shard_partial(month_dir: str, shard_meta: dict, timeline,
     with tempfile.TemporaryDirectory(prefix="xs_shard_") as tmpdir:
         reader = open_shard(month_dir, shard_meta, tmpdir)
         _fold_shard(
-            reader, shard_meta["samples"], timeline, anchors_tod, hs,
-            target_types, shape, out, keep_samples,
-            schema=schema, spec=spec, price=price,
+            reader,
+            shard_meta["samples"],
+            timeline,
+            anchors_tod,
+            hs,
+            target_types,
+            shape,
+            out,
+            keep_samples,
+            schema=schema,
+            spec=spec,
+            price=price,
         )
     return out
 
 
-def _fold_shard(reader, n_samples, timeline, anchors_tod, hs, target_types,
-                shape, out, keep_samples, *, schema=None, spec=None,
-                price=None):
+def _fold_shard(
+    reader,
+    n_samples,
+    timeline,
+    anchors_tod,
+    hs,
+    target_types,
+    shape,
+    out,
+    keep_samples,
+    *,
+    schema=None,
+    spec=None,
+    price=None,
+):
     """Accumulate every ticker-day in one shard into ``out``, keyed by date.
 
     ``timeline`` may also be a Market-1T holiday schedule, as it was before
@@ -479,13 +527,20 @@ def _fold_shard(reader, n_samples, timeline, anchors_tod, hs, target_types,
 
         y = np.full(shape, np.nan)
         y[keep] = anchor_targets(
-            features, hs, rows[keep], types=target_types,
-            spec=spec, schema=schema, price=price,
+            features,
+            hs,
+            rows[keep],
+            types=target_types,
+            spec=spec,
+            schema=schema,
+            price=price,
         )
 
         if date_str not in out:
             out[date_str] = (
-                np.zeros(shape), np.zeros(shape), np.zeros(shape, dtype=np.int64),
+                np.zeros(shape),
+                np.zeros(shape),
+                np.zeros(shape, dtype=np.int64),
                 [],
             )
         accumulate(*out[date_str][:3], y)
@@ -525,8 +580,10 @@ def build_month(
     schema = MARKET_SCHEMA
     timeline = as_timeline(holiday_csv)
     if objective is None:
-        objective = Objective(types=None if target_types is None else tuple(target_types),
-                              horizons=tuple(horizons))
+        objective = Objective(
+            types=None if target_types is None else tuple(target_types),
+            horizons=tuple(horizons),
+        )
     objective = objective.resolve(schema)
     target_types, horizons, price = objective.types, objective.horizons, objective.price
     spec = objective.spec(timeline)
@@ -545,8 +602,15 @@ def build_month(
 
     parts = Parallel(n_jobs=workers, backend="loky")(
         delayed(_shard_partial)(
-            str(month_dir), s, timeline, target_types, horizons, keep_samples,
-            schema, spec, price,
+            str(month_dir),
+            s,
+            timeline,
+            target_types,
+            horizons,
+            keep_samples,
+            schema,
+            spec,
+            price,
         )
         for s in shards
     )
@@ -559,7 +623,9 @@ def build_month(
         for date_str, (s, q, c, vals) in part.items():
             if date_str not in merged:
                 merged[date_str] = (
-                    np.zeros(shape), np.zeros(shape), np.zeros(shape, dtype=np.int64),
+                    np.zeros(shape),
+                    np.zeros(shape),
+                    np.zeros(shape, dtype=np.int64),
                     [],
                 )
             m = merged[date_str]
@@ -573,11 +639,14 @@ def build_month(
     sums = np.stack([merged[d][0] for d in dates]) if D else np.zeros((0, *shape))
     sqs = np.stack([merged[d][1] for d in dates]) if D else np.zeros((0, *shape))
     cnts = (
-        np.stack([merged[d][2] for d in dates]) if D
+        np.stack([merged[d][2] for d in dates])
+        if D
         else np.zeros((0, *shape), dtype=np.int64)
     )
     table = build_cross_section_metadata(
-        sums, sqs, cnts,
+        sums,
+        sqs,
+        cnts,
         ([np.stack(merged[d][3]) for d in dates] if keep_samples else None),
         QUANTILE_LEVELS,
         include_quantiles="rank" in transforms,
@@ -609,36 +678,64 @@ def build_month(
 
 
 def main(argv=None, *, default_mosaic_dir=None, default_holiday_csv=None):
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     default_mosaic_dir = default_mosaic_dir or os.environ.get("MOSAIC_DIR")
     default_holiday_csv = default_holiday_csv or os.environ.get("HOLIDAY_CSV")
-    p.add_argument("--mosaic-dir", default=default_mosaic_dir,
-                   required=default_mosaic_dir is None, help="sparse mosaic root ($MOSAIC_DIR)")
+    p.add_argument(
+        "--mosaic-dir",
+        default=default_mosaic_dir,
+        required=default_mosaic_dir is None,
+        help="sparse mosaic root ($MOSAIC_DIR)",
+    )
     p.add_argument("--out-dir", required=True)
     p.add_argument("--start", required=True, help="first month, YYYY-MM")
     p.add_argument("--end", required=True, help="last month, YYYY-MM (inclusive)")
-    p.add_argument("--holiday-csv", default=default_holiday_csv,
-                   required=default_holiday_csv is None, help="($HOLIDAY_CSV)")
+    p.add_argument(
+        "--holiday-csv",
+        default=default_holiday_csv,
+        required=default_holiday_csv is None,
+        help="($HOLIDAY_CSV)",
+    )
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--overwrite", action="store_true")
-    p.add_argument("--target-types", nargs="+", choices=TARGET_TYPES, default=None,
-                   help="default: every family the store's schema supports")
-    p.add_argument("--price", choices=("vwap", "mid", "close"), default=None,
-                   help="price method of the return target (default: the schema's richest)")
-    p.add_argument("--window", type=int, default=None,
-                   help="measurement (execution) window in seconds; default 60")
-    p.add_argument("--horizons", nargs="+", type=int,
-                   default=list(DEFAULT_TARGET_HORIZONS))
-    p.add_argument("--transforms", nargs="+", choices=TARGET_TRANSFORMS,
-                   default=list(TARGET_TRANSFORMS))
+    p.add_argument(
+        "--target-types",
+        nargs="+",
+        choices=TARGET_TYPES,
+        default=None,
+        help="default: every family the store's schema supports",
+    )
+    p.add_argument(
+        "--price",
+        choices=("vwap", "mid", "close"),
+        default=None,
+        help="price method of the return target (default: the schema's richest)",
+    )
+    p.add_argument(
+        "--window",
+        type=int,
+        default=None,
+        help="measurement (execution) window in seconds; default 60",
+    )
+    p.add_argument(
+        "--horizons", nargs="+", type=int, default=list(DEFAULT_TARGET_HORIZONS)
+    )
+    p.add_argument(
+        "--transforms",
+        nargs="+",
+        choices=TARGET_TRANSFORMS,
+        default=list(TARGET_TRANSFORMS),
+    )
     args = p.parse_args(argv)
 
     out_dir = Path(args.out_dir)
     months = month_dirs(Path(args.mosaic_dir), args.start, args.end)
     if not months:
-        raise SystemExit(f"No months in [{args.start}, {args.end}] under {args.mosaic_dir}")
-
+        raise SystemExit(
+            f"No months in [{args.start}, {args.end}] under {args.mosaic_dir}"
+        )
 
     for ym, md in months:
         if (out_dir / f"{ym}.npz").is_file() and not args.overwrite:
@@ -648,12 +745,18 @@ def main(argv=None, *, default_mosaic_dir=None, default_holiday_csv=None):
         from stable_finance.dataset.objective import Objective
 
         build_month(
-            ym, md, out_dir, args.holiday_csv, args.workers,
+            ym,
+            md,
+            out_dir,
+            args.holiday_csv,
+            args.workers,
             transforms=tuple(args.transforms),
             objective=Objective(
                 types=tuple(args.target_types) if args.target_types else None,
-                horizons=tuple(args.horizons), price=args.price,
-                window_seconds=args.window if args.window is not None else 60),
+                horizons=tuple(args.horizons),
+                price=args.price,
+                window_seconds=args.window if args.window is not None else 60,
+            ),
         )
         print(f"  ({time.time() - t0:.0f}s)", flush=True)
 
