@@ -6,9 +6,8 @@ import json
 
 import numpy as np
 import pytest
-
-pytest.importorskip("streaming")  # the MDS extra (`uv sync --extra mds`)
-from helpers import IdentityStats as _IdentityStats, market1t_store
+from helpers import IdentityStats as _IdentityStats
+from helpers import market1t_store
 
 from stable_finance import forward_returns_from_days, market_from_days
 from stable_finance.dataset import (
@@ -24,19 +23,15 @@ from stable_finance.dataset import (
 )
 from stable_finance.dataset.datasets.market1t.daystore import (
     DayRecord,
-    convert_month,
+    build_day,
     discover_days,
     iter_span_records,
     materialize_objective,
 )
-from stable_finance.dataset.datasets.market1t.mosaic import (
-    DENSE_MDS_COLUMNS,
-    MDS_COLUMNS,
-)
 from stable_finance.dataset.datasets.market1t.spec import timeline_bounds_est
+from stable_finance.dataset.datasets.market1t.store import Market1TStore
 from stable_finance.dataset.objective import cross_section_transforms
 from stable_finance.dataset.outcomes import anchor_indices
-
 
 DATES = ("2023-01-03", "2023-01-04")
 
@@ -58,7 +53,7 @@ def _session(rng, n_rows, seed_price):
     f[:, 7] = rng.poisson(30, n_rows) * (rng.random(n_rows) < 0.6)  # volume
     f[:, 8] = np.minimum(f[:, 7], rng.poisson(3, n_rows))  # n
     f[:, 1] = np.where(f[:, 7] > 0, mid + rng.normal(0, 0.003, n_rows), np.nan)
-    # The dense mosaic forward-fills vwap over zero-volume seconds.
+    # A dense session forward-fills vwap over zero-volume seconds.
     idx = np.arange(n_rows)
     src = np.where(np.isnan(f[:, 1]), 0, idx)
     np.maximum.accumulate(src, out=src)
@@ -73,17 +68,12 @@ def _session(rng, n_rows, seed_price):
 
 
 @pytest.fixture(scope="module")
-def mosaic(tmp_path_factory):
-    """A shuffled dense month plus its sparse twin (for the anchor tables)."""
-    pytest.importorskip("streaming")
-    from streaming import MDSWriter
-
-    root = tmp_path_factory.mktemp("mosaic")
-    dense, sparse = root / "dense" / "2023" / "01", root / "sparse" / "2023" / "01"
+def month_records():
+    """Dense ticker-day records for two trading dates."""
     rng = np.random.default_rng(7)
     records = []
     for d, date in enumerate(DATES):
-        ts_open, ts_close = timeline_bounds_est(date)
+        ts_open, _ = timeline_bounds_est(date)
         for t, ticker in enumerate(TICKERS):
             # One late starter (a trimmed grid) and one stub too short to
             # enter any cross-section.
@@ -97,45 +87,24 @@ def mosaic(tmp_path_factory):
                     "features": f,
                 }
             )
-    order = rng.permutation(len(records))
-    with MDSWriter(
-        out=str(dense),
-        columns=DENSE_MDS_COLUMNS,
-        compression="zstd",
-        size_limit=1 << 22,
-    ) as w:
-        for i in order:
-            w.write(records[i])
-    with MDSWriter(
-        out=str(sparse), columns=MDS_COLUMNS, compression="zstd", size_limit=1 << 22
-    ) as w:
-        for i in order:
-            r = records[i]
-            w.write(
-                {
-                    "ticker": r["ticker"],
-                    "date": r["date"],
-                    "ts_interval": (
-                        r["grid_start"] + np.arange(len(r["features"]))
-                    ).astype(np.int32),
-                    "features": r["features"],
-                }
-            )
-    return {"dense": dense, "sparse": sparse, "records": records, "root": root}
+    return records
 
 
 @pytest.fixture(scope="module")
-def store(mosaic, tmp_path_factory):
+def store(month_records, tmp_path_factory):
     out = tmp_path_factory.mktemp("daystore")
-    convert_month(mosaic["dense"], out, None, verify_every=1, log=lambda m: None)
+    days = [
+        build_day([r for r in month_records if r["date"] == d], d, None) for d in DATES
+    ]
+    Market1TStore.write(out / "2023" / "01", days)
     return out
 
 
-def test_every_ticker_day_is_present_once_and_byte_identical(mosaic, store):
-    days = discover_days(store, "2023-01-01", "2023-01-31")
-    assert [d.name for d in days] == list(DATES)
+def test_every_ticker_day_is_present_once_and_byte_identical(month_records, store):
+    opened = Market1TStore.open(store / "2023" / "01")
+    assert opened.dates == DATES
     seen = set()
-    by_key = {(r["ticker"], r["date"]): r for r in mosaic["records"]}
+    by_key = {(r["ticker"], r["date"]): r for r in month_records}
     for rec in iter_span_records(store, "2023-01-01", "2023-01-31"):
         key = (rec["ticker"], rec["date"])
         assert key not in seen
@@ -144,12 +113,11 @@ def test_every_ticker_day_is_present_once_and_byte_identical(mosaic, store):
         assert rec["grid_start"] == src["grid_start"]
         np.testing.assert_array_equal(rec["features"], src["features"])
     assert len(seen) == len(by_key)
-    index = json.loads((store / "2023" / "01" / "index.json").read_text())
-    assert index["n_ticker_days"] == len(by_key)
+    assert opened.num_series == len(by_key)
 
 
 def test_the_grid_is_nan_before_the_first_quote_and_dense_after(store):
-    day = DayRecord(store / "2023" / "01" / DATES[0])
+    day = Market1TStore.open(store / "2023" / "01").day(0)
     c = day.ticker_index("CCC")
     assert day.first_row[c] == 5_000 and day.rows == ROWS and day.open_tod == 0
     assert day.features.shape == (len(TICKERS), 9, ROWS)
@@ -165,8 +133,8 @@ def test_the_grid_is_nan_before_the_first_quote_and_dense_after(store):
         day.window([0], ROWS - 10, 100)
 
 
-def test_raw_targets_are_anchor_targets_of_each_record(store, mosaic):
-    day = DayRecord(store / "2023" / "01" / DATES[1])
+def test_raw_targets_are_anchor_targets_of_each_record(store):
+    day = Market1TStore.open(store / "2023" / "01").day(1)
     raw = day.targets_array("raw")
     assert raw.shape == (len(anchor_indices()), len(TICKERS), 3, 6)
     for i, ticker in enumerate(TICKERS):
@@ -194,17 +162,20 @@ def test_raw_targets_are_anchor_targets_of_each_record(store, mosaic):
     assert np.isnan(day.targets("raw", 17, [0], ["return"], [900])).all()  # off-lattice
 
 
-def test_transforms_agree_with_the_anchor_tables(store, mosaic, tmp_path):
+def test_transforms_agree_with_the_anchor_tables(store, tmp_path):
     """The uniform/zscore/rank stored here == what AnchorTargetStats returns
     from a build_targets table on the same month, per (ticker, anchor)."""
     from stable_finance.dataset.datasets.market1t.tables import build_month
 
     holidays = tmp_path / "holidays.csv"
     holidays.write_text("date,status,start_time,end_time\n")
-    table = build_month("2023-01", mosaic["sparse"], tmp_path / "xs", str(holidays), 1)
+    table = build_month(
+        "2023-01", store / "2023" / "01", tmp_path / "xs", str(holidays), 2
+    )
     stats = AnchorTargetStats(table)
-    for date in DATES:
-        day = DayRecord(store / "2023" / "01" / date)
+    opened = Market1TStore.open(store / "2023" / "01")
+    for day in opened.days():
+        date = day.date
         raw = day.targets_array("raw")
         for name in ("uniform", "zscore", "rank"):
             stored = day.targets_array(name)
@@ -230,7 +201,7 @@ def test_transforms_agree_with_the_anchor_tables(store, mosaic, tmp_path):
                     )
     # Five names per cell is under MIN_NAMES, so uniform/zscore are NaN
     # everywhere in this tiny month while rank (no threshold) is not.
-    day = DayRecord(store / "2023" / "01" / DATES[0])
+    day = opened.day(0)
     assert day.count.max() == 5
     assert not np.isfinite(day.targets_array("uniform")).any()
     assert np.isfinite(day.targets_array("rank")).any()
@@ -255,14 +226,13 @@ def test_transforms_on_a_wide_cross_section():
     assert np.all(np.diff(r[order]) >= 0) and abs(r).max() < 3
 
 
-def test_discovery_falls_back_to_a_scan_while_a_month_is_being_written(store, tmp_path):
+def test_discovery_falls_back_to_a_scan_while_a_month_is_being_written(tmp_path):
+    legacy = market1t_store(tmp_path / "legacy", DATES, n_tickers=4)
     partial = tmp_path / "partial"
     (partial / "2023" / "01").mkdir(parents=True)
     import shutil
 
-    shutil.copytree(
-        store / "2023" / "01" / DATES[1], partial / "2023" / "01" / DATES[1]
-    )
+    shutil.copytree(legacy[1], partial / "2023" / "01" / DATES[1])
     assert [d.name for d in discover_days(partial, "2023-01-01", "2023-01-31")] == [
         DATES[1]
     ]
@@ -273,7 +243,7 @@ def test_discovery_falls_back_to_a_scan_while_a_month_is_being_written(store, tm
 def test_stored_targets_are_the_default_objective(store):
     from stable_finance.dataset import DEFAULT_TARGET_HORIZONS, Objective
 
-    day = DayRecord(store / "2023" / "01" / DATES[1])
+    day = Market1TStore.open(store / "2023" / "01").day(1)
     default = day.default_objective
     assert default.types == ("return", "volatility_change", "spread_change")
     assert default.horizons == DEFAULT_TARGET_HORIZONS
@@ -287,18 +257,18 @@ def test_a_recomputed_objective_reproduces_the_stored_targets_exactly(store):
     """A different key forces recomputation from the stored features."""
     from stable_finance.dataset import Objective
 
-    day = DayRecord(store / "2023" / "01" / DATES[1])
+    day = Market1TStore.open(store / "2023" / "01").day(1)
     same_labels = Objective(min_names=19)  # same raw definition, different key
     assert same_labels.resolve(day.schema).key != day.default_objective.key
     raw = day.objective_arrays(same_labels)["raw"]
     np.testing.assert_array_equal(raw, day.targets_array("raw"))
 
 
-def test_a_record_written_before_objectives_reads_the_same(store, tmp_path):
+def test_a_record_written_before_objectives_reads_the_same(tmp_path):
     import shutil
 
-    source = store / "2023" / "01" / DATES[0]
-    copy = tmp_path / "2023" / "01" / DATES[0]
+    (source,) = market1t_store(tmp_path / "src", [DATES[0]], n_tickers=4)
+    copy = tmp_path / "copy" / "2023" / "01" / DATES[0]
     shutil.copytree(source, copy)
     meta = json.loads((copy / "meta.json").read_text())
     for key in ("schema", "origin", "timeline", "objective"):
@@ -468,9 +438,9 @@ def test_market_from_days_reads_what_every_execution_model_needs(tmp_path):
     assert market.level == "book"
     k = 10
     row = second.anchor_row(int(second.anchors[k]))
-    bid, ask, bsz, asz, vol, vwap = (
+    bid, ask, bsz, vol, vwap = (
         second.schema.role_index(r)
-        for r in ("bid_price", "ask_price", "bid_size", "ask_size", "volume", "vwap")
+        for r in ("bid_price", "ask_price", "bid_size", "volume", "vwap")
     )
     f = np.asarray(second.features, dtype=np.float64)
     np.testing.assert_allclose(market.get("bid_price")[k], f[:, bid, row])

@@ -174,8 +174,8 @@ def sparse_to_dense_grid(
 class SessionPreprocessor:
     """Turn a raw backend record into a dense :class:`MarketSession`.
 
-    The processor is deliberately independent from MDS. A future LanceDB
-    backend only needs to produce the same raw mapping keys.
+    The processor is deliberately independent from the storage: a backend
+    only needs to produce the same raw mapping keys.
 
     ``timeline`` is the dataset's clock: when the market is open and how
     long a row is. Left out, it is Market-1T's regular session.
@@ -864,39 +864,27 @@ def iter_month_panel(
     num_shards: int = 1,
     **kwargs,
 ):
-    """Yield model-neutral view batches from an MDS month.
+    """Yield model-neutral view batches from a month of a store.
 
-    ``schedule`` is the month's holiday schedule (or timeline).
+    ``month_dir`` holds a ``Market1TStore`` or the month's day records, split
+    by day between ``num_shards`` readers. ``schedule`` is the month's holiday
+    schedule (or timeline).
     """
-    import tempfile
-
-    from stable_finance.dataset.datasets.market1t.mosaic import (
-        open_shard,
-        shard_list,
-    )
+    from stable_finance.dataset.datasets.market1t.store import open_month
 
     if batch_size < 1 or num_shards < 1 or not 0 <= shard_index < num_shards:
         raise ValueError("invalid batch or shard configuration")
-    shards = shard_list(month_dir)[shard_index::num_shards]
     views: list[np.ndarray] = []
     observations: list[PanelObservation] = []
-    with tempfile.TemporaryDirectory(prefix="stable_finance_panel_") as scratch:
-        for shard in shards:
-            reader = open_shard(month_dir, shard, scratch)
-            for index in range(shard["samples"]):
-                rows = build_sample_panel(
-                    reader.get_item(index),
-                    schedule,
-                    anchors,
-                    stats,
-                    **kwargs,
-                )
-                for row in rows:
-                    views.append(row.view)
-                    observations.append(row)
-                    if len(views) == batch_size:
-                        yield np.stack(views), observations
-                        views, observations = [], []
+    for day in open_month(month_dir)[shard_index::num_shards]:
+        for sample in day.iter_records():
+            for row in build_sample_panel(sample, schedule, anchors, stats, **kwargs):
+                views.append(row.view)
+                observations.append(row)
+                if len(views) == batch_size:
+                    yield np.stack(views), observations
+                    views, observations = [], []
+        day.close()
     if views:
         yield np.stack(views), observations
 

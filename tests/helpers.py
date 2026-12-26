@@ -1,5 +1,6 @@
 """Small stand-ins shared by tests in several folders."""
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -26,7 +27,7 @@ def market1t_features(rng, n_rows, seed_price):
     f[:, 7] = rng.poisson(30, n_rows) * (rng.random(n_rows) < 0.6)  # volume
     f[:, 8] = np.minimum(f[:, 7], rng.poisson(3, n_rows))  # n
     f[:, 1] = np.where(f[:, 7] > 0, mid + rng.normal(0, 0.003, n_rows), np.nan)
-    # The dense mosaic forward-fills vwap over zero-volume seconds.
+    # A dense session forward-fills vwap over zero-volume seconds.
     idx = np.arange(n_rows)
     src = np.where(np.isnan(f[:, 1]), 0, idx)
     np.maximum.accumulate(src, out=src)
@@ -40,6 +41,90 @@ def market1t_features(rng, n_rows, seed_price):
     return f
 
 
+def market1t_records(rng, date, tickers, *, price=20.0, late=()) -> list[dict]:
+    """A dense record per ticker; those in ``late`` start 5,000 rows in."""
+    from stable_finance.dataset.datasets.market1t.spec import timeline_bounds_est
+
+    ts_open, ts_close = timeline_bounds_est(date)
+    first = [5_000 if t in late else 0 for t in tickers]
+    return [
+        {
+            "ticker": ticker,
+            "date": date,
+            "grid_start": ts_open + first[k],
+            "features": market1t_features(
+                rng, ts_close - ts_open - first[k], price + k
+            ),
+        }
+        for k, ticker in enumerate(tickers)
+    ]
+
+
+def market1t_days(
+    dates=("2023-01-03",),
+    n_tickers: int = 24,
+    *,
+    seed: int = 0,
+    late=(),
+    objective=None,
+):
+    """Synthetic ``DayArrays``, one date at a time."""
+    from stable_finance.dataset.datasets.market1t.daystore import build_day
+
+    rng = np.random.default_rng(seed)
+    tickers = [f"T{k:02d}" for k in range(n_tickers)]
+    for d, date in enumerate(dates):
+        records = market1t_records(rng, date, tickers, price=20.0 + d, late=late)
+        yield build_day(records, date, None, objective=objective)
+
+
+def write_v1_day(out_dir: Path, arrays, *, compress: bool = False) -> dict:
+    """Write a legacy version-1 day directory (``.npy`` or ``.npy.zst``) for read-only tests."""
+    from stable_finance.dataset.datasets.market1t.daystore import (
+        FEATURES,
+        FEATURES_ZST,
+        _save_targets,
+        grid_metadata,
+    )
+
+    arrays.validate()
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    np.save(out / FEATURES, arrays.features.astype(np.float32))
+    raw = (out / FEATURES).read_bytes()
+    if compress:
+        import zstandard
+
+        (out / FEATURES).unlink()
+        (out / FEATURES_ZST).write_bytes(
+            zstandard.ZstdCompressor(level=1).compress(raw)
+        )
+    np.save(out / "first_row.npy", arrays.first_row.astype(np.int32))
+    _save_targets(out, {**arrays.targets, "count": arrays.count})
+    grid = {
+        k: v
+        for k, v in grid_metadata(arrays).items()
+        if k not in ("exec_delay_seconds", "exec_depth_seconds")
+    }
+    meta = {
+        "version": 1,
+        "date": arrays.date,
+        "tickers": list(arrays.tickers),
+        "rows": int(arrays.rows),
+        "open_tod": int(arrays.open_tod),
+        "origin": int(arrays.origin),
+        "features_bytes": len(raw),
+        **grid,
+    }
+    (out / "meta.json").write_text(json.dumps(meta))
+    return {
+        "date": arrays.date,
+        "n_tickers": len(arrays.tickers),
+        "rows": int(arrays.rows),
+        "features_bytes": len(raw),
+    }
+
+
 def market1t_store(
     root,
     dates=("2023-01-03",),
@@ -48,45 +133,38 @@ def market1t_store(
     seed: int = 0,
     late=(),
     objective=None,
+    compress: bool = False,
 ) -> list[Path]:
-    """A small real Market-1T day store, written from synthetic dense sessions.
+    """A small legacy version-1 Market-1T daystore from synthetic dense sessions.
 
     ``late`` names tickers whose grid starts 5,000 rows in. Enough names (24)
     for a cross-section to clear MIN_NAMES.
     """
-    from stable_finance.dataset.datasets.market1t.daystore import (
-        build_day,
-        month_dir,
-        write_day,
-        write_month_index,
-    )
-    from stable_finance.dataset.datasets.market1t.spec import timeline_bounds_est
+    from stable_finance.dataset.datasets.market1t.daystore import month_dir
 
-    rng = np.random.default_rng(seed)
     root, paths, entries = Path(root), [], {}
-    tickers = [f"T{k:02d}" for k in range(n_tickers)]
-    for d, date in enumerate(dates):
-        ts_open, ts_close = timeline_bounds_est(date)
-        records = []
-        for k, ticker in enumerate(tickers):
-            first = 5_000 if ticker in late else 0
-            records.append(
-                {
-                    "ticker": ticker,
-                    "date": date,
-                    "grid_start": ts_open + first,
-                    "features": market1t_features(
-                        rng, ts_close - ts_open - first, 20.0 + k + d
-                    ),
-                }
-            )
-        arrays = build_day(records, date, None, objective=objective)
-        mdir = month_dir(root, date[:7])
-        mdir.mkdir(parents=True, exist_ok=True)
+    for arrays in market1t_days(
+        dates, n_tickers, seed=seed, late=late, objective=objective
+    ):
+        mdir = month_dir(root, arrays.date[:7])
+        path = mdir / arrays.date
         entries.setdefault(mdir, []).append(
-            write_day(mdir / date, arrays, compress=False)
+            write_v1_day(path, arrays, compress=compress)
         )
-        paths.append(mdir / date)
+        paths.append(path)
     for mdir, month_entries in entries.items():
-        write_month_index(mdir, month_entries)
+        month_entries = sorted(month_entries, key=lambda e: e["date"])
+        (mdir / "index.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "days": month_entries,
+                    "n_ticker_days": int(sum(e["n_tickers"] for e in month_entries)),
+                    "features_bytes": int(
+                        sum(e["features_bytes"] for e in month_entries)
+                    ),
+                },
+                indent=1,
+            )
+        )
     return paths

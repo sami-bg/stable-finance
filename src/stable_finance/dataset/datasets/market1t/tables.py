@@ -9,15 +9,15 @@ one for fitting without recomputing or hiding the others.
 
 BUILDING TABLES. Build monthly cross-sectional anchor tables and empirical target transforms.
 
-One pass over a month's mosaic shards folds every (ticker, date) into running
+One pass over a month's stored days folds every (ticker, date) into running
 moments of the raw forward targets on the 5-minute anchor grid, then writes
 moments and order statistics per (date, anchor, target_type, horizon). Training and
 eval both look the target up here, so the cross-section a sample is
 standardized against is identical no matter which pipeline reads it.
 
-The table is the ONLY place the cross-section exists: a streaming sample sees
-one stock, so ``mu``/``sigma`` across ~700 names at a shared instant can never
-be assembled at training time.
+A sample drawn one ticker-day at a time sees one stock, so ``mu``/``sigma``
+across ~700 names at a shared instant come from here. A cell read from a day
+record carries its own cross-section's labels.
 
 Cost is ~1 decode per ticker-day and the arithmetic is vectorized over all
 (anchor, type, horizon) cells at once. The exact uniform target stores the
@@ -26,14 +26,13 @@ moment-only format.
 
 Usage:
     sf-build-targets \
-        --out-dir /data/lab/market-jepa-mosaic/xs_anchor_stats \
+        --out-dir /data/lab/market-1t/xs_anchor_stats \
         --start 2023-01 --end 2023-02
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import time
 import warnings
@@ -43,20 +42,20 @@ from pathlib import Path
 import numpy as np
 
 from stable_finance.dataset.anchors import DEFAULT_TARGET_HORIZONS
+from stable_finance.dataset.datasets.market1t.daystore import MIN_ROWS
 from stable_finance.dataset.datasets.market1t.spec import (
     MARKET_SCHEMA,
     as_timeline,
     month_dirs,
 )
-from stable_finance.dataset.datasets.market1t.views import sparse_to_dense_grid
+from stable_finance.dataset.datasets.market1t.store import open_month
 from stable_finance.dataset.objective import MIN_NAMES, QUANTILE_LEVELS
+from stable_finance.dataset.outcomes import ANCHOR_TARGET_TYPES as TARGET_TYPES
 from stable_finance.dataset.outcomes import (
-    ANCHOR_TARGET_TYPES as TARGET_TYPES,
     anchor_offsets,
     anchor_targets,
 )
 from stable_finance.dataset.schema import default_schema
-
 
 # ── tables ───────────────────────────────────────────────────────────────────
 
@@ -126,7 +125,7 @@ class AnchorTargetStats:
         self._h_idx = {int(value): i for i, value in enumerate(self.horizons)}
 
     @classmethod
-    def load_months(cls, paths) -> "AnchorTargetStats":
+    def load_months(cls, paths) -> AnchorTargetStats:
         parts = [cls(path) for path in paths]
         if not parts:
             raise ValueError("no anchor-stat tables given")
@@ -420,9 +419,8 @@ def _normal_ppf(u: float) -> float:
 # ── building tables ──────────────────────────────────────────────────────────
 
 
-def _shard_partial(
-    month_dir: str,
-    shard_meta: dict,
+def _fold_day(
+    day,
     timeline,
     target_types: tuple[str, ...],
     horizons: tuple[int, ...],
@@ -431,96 +429,35 @@ def _shard_partial(
     spec=None,
     price: str | None = None,
 ):
-    """Fold one shard's ticker-days into per-date moment arrays.
+    """Fold one day's ticker-days into moment arrays.
 
-    Returns ``{date: (sums, sqs, cnts)}``, each (A, T, H). Runs in a worker
-    process; the timeline pickles (Market-1T's re-reads its holiday file).
+    ``day`` is a :class:`~stable_finance.dataset.datasets.market1t.daystore.DayReader`.
+    Returns ``(date, (sums, sqs, cnts, samples))``, the arrays each (A, T, H),
+    or None for a day no ticker counts in. Runs in a worker process: the day
+    and the timeline pickle by path.
     """
-    import tempfile
-
-    from stable_finance.dataset.datasets.market1t.mosaic import open_shard
-
     schema = default_schema(schema)
     timeline = as_timeline(timeline)
+    if not timeline.is_open(day.date):
+        return None  # market closed — a stray day on a holiday
     spec = spec if spec is not None else timeline.anchor_spec()
     anchors_tod = anchor_offsets(spec)
     hs = list(horizons)
     shape = (len(anchors_tod), len(target_types), len(hs))
-
-    out: dict[str, tuple] = {}
-    with tempfile.TemporaryDirectory(prefix="xs_shard_") as tmpdir:
-        reader = open_shard(month_dir, shard_meta, tmpdir)
-        _fold_shard(
-            reader,
-            shard_meta["samples"],
-            timeline,
-            anchors_tod,
-            hs,
-            target_types,
-            shape,
-            out,
-            keep_samples,
-            schema=schema,
-            spec=spec,
-            price=price,
-        )
-    return out
-
-
-def _fold_shard(
-    reader,
-    n_samples,
-    timeline,
-    anchors_tod,
-    hs,
-    target_types,
-    shape,
-    out,
-    keep_samples,
-    *,
-    schema=None,
-    spec=None,
-    price=None,
-):
-    """Accumulate every ticker-day in one shard into ``out``, keyed by date.
-
-    ``timeline`` may also be a Market-1T holiday schedule, as it was before
-    timelines existed.
-    """
-    schema = default_schema(schema)
-    timeline = as_timeline(timeline)
-    spec = spec if spec is not None else timeline.anchor_spec()
-    bar = timeline.bar_seconds
-    for i in range(n_samples):
-        sample = reader.get_item(i)
-        date_str = str(sample["date"])
-        if not timeline.is_open(date_str):
-            continue  # market closed — a stray sample on a holiday
-        try:
-            ts_open, ts_close = timeline.bounds(date_str)
-        except ValueError:
+    sums, squares = np.zeros(shape), np.zeros(shape)
+    counts = np.zeros(shape, dtype=np.int64)
+    samples = []
+    origin = timeline.origin(day.date)
+    for record in day.iter_records():
+        features = record["features"]
+        if len(features) < MIN_ROWS:
             continue
-        res = sparse_to_dense_grid(
-            ts_sec=sample["ts_interval"],
-            features=sample["features"],
-            ts_open_sec=ts_open,
-            ts_close_sec=ts_close,
-            ffill_indices=schema.forward_fill_indices,
-            zerofill_indices=schema.zero_fill_indices,
-            trim_leading_nan=True,
-            bar_seconds=bar,
-        )
-        if res is None or len(res[1]) < 10:
-            continue
-        canonical_sec, features = res
-
         # Decisions are instants measured from the timeline's origin (for
         # Market-1T the standard 09:30 open, the dataset's meta.tod_sec
         # convention). A ticker that starts quoting late has its grid trimmed,
         # so its row 0 is NOT the origin and the decision must be shifted by
         # that offset before indexing.
-        tod_offset = int(canonical_sec[0]) - timeline.origin(date_str)
-        rows = (anchors_tod - tod_offset) // bar
+        rows = (anchors_tod - (record["grid_start"] - origin)) // timeline.bar_seconds
         keep = (rows >= 0) & (rows < len(features))
         if not keep.any():
             continue
@@ -535,22 +472,17 @@ def _fold_shard(
             schema=schema,
             price=price,
         )
-
-        if date_str not in out:
-            out[date_str] = (
-                np.zeros(shape),
-                np.zeros(shape),
-                np.zeros(shape, dtype=np.int64),
-                [],
-            )
-        accumulate(*out[date_str][:3], y)
+        accumulate(sums, squares, counts, y)
         # Retain the raw value so the cell's empirical CDF can be quantized
         # later. (mu, sigma) is not enough for a RANK target: assuming the
         # cross-section is Gaussian makes Phi^-1(Phi(z)) collapse back to z,
         # so the whole point is the shape the two moments throw away.
         # ~600 ticker-days x (A,T,H) float32 is ~34 MB per date — cheap.
-        if keep_samples:
-            out[date_str][3].append(y.astype(np.float32))
+        samples.append(y.astype(np.float32))
+    day.close()
+    if not samples:
+        return None
+    return day.date, (sums, squares, counts, samples if keep_samples else None)
 
 
 def build_month(
@@ -567,6 +499,8 @@ def build_month(
 ) -> Path:
     """Build one month, calculating only requested families and horizons.
 
+    ``month_dir`` holds a ``Market1TStore`` or the month's day records;
+    ``workers`` processes fold its days in parallel.
     ``holiday_csv`` is the holiday file (its path, or a schedule or timeline)
     that gives short days their early close.
     ``objective`` sets types, horizons, price and measurement window together;
@@ -597,13 +531,9 @@ def build_month(
     if not target_types or not horizons:
         raise ValueError("target_types and horizons cannot be empty")
     keep_samples = bool({"uniform", "rank"} & set(transforms))
-    with open(month_dir / "index.json") as f:
-        shards = json.load(f)["shards"]
-
     parts = Parallel(n_jobs=workers, backend="loky")(
-        delayed(_shard_partial)(
-            str(month_dir),
-            s,
+        delayed(_fold_day)(
+            day,
             timeline,
             target_types,
             horizons,
@@ -612,27 +542,13 @@ def build_month(
             spec,
             price,
         )
-        for s in shards
+        for day in open_month(month_dir)
     )
 
     anchors_tod = anchor_offsets(spec)
     hs = list(horizons)
     shape = (len(anchors_tod), len(target_types), len(hs))
-    merged: dict[str, tuple] = {}
-    for part in parts:
-        for date_str, (s, q, c, vals) in part.items():
-            if date_str not in merged:
-                merged[date_str] = (
-                    np.zeros(shape),
-                    np.zeros(shape),
-                    np.zeros(shape, dtype=np.int64),
-                    [],
-                )
-            m = merged[date_str]
-            m[0][:] += s
-            m[1][:] += q
-            m[2][:] += c
-            m[3].extend(vals)
+    merged: dict[str, tuple] = dict(part for part in parts if part is not None)
 
     dates = sorted(merged)
     D = len(dates)
@@ -677,17 +593,21 @@ def build_month(
     return path
 
 
-def main(argv=None, *, default_mosaic_dir=None, default_holiday_csv=None):
+def main(argv=None, *, default_store_dir=None, default_holiday_csv=None):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    default_mosaic_dir = default_mosaic_dir or os.environ.get("MOSAIC_DIR")
+    default_store_dir = (
+        default_store_dir
+        or os.environ.get("MARKET1T_STORE_DIR")
+        or os.environ.get("DAYSTORE_DIR")
+    )
     default_holiday_csv = default_holiday_csv or os.environ.get("HOLIDAY_CSV")
     p.add_argument(
-        "--mosaic-dir",
-        default=default_mosaic_dir,
-        required=default_mosaic_dir is None,
-        help="sparse mosaic root ($MOSAIC_DIR)",
+        "--store-dir",
+        default=default_store_dir,
+        required=default_store_dir is None,
+        help="root of month stores or day records ($MARKET1T_STORE_DIR, else $DAYSTORE_DIR)",
     )
     p.add_argument("--out-dir", required=True)
     p.add_argument("--start", required=True, help="first month, YYYY-MM")
@@ -731,10 +651,10 @@ def main(argv=None, *, default_mosaic_dir=None, default_holiday_csv=None):
     args = p.parse_args(argv)
 
     out_dir = Path(args.out_dir)
-    months = month_dirs(Path(args.mosaic_dir), args.start, args.end)
+    months = month_dirs(Path(args.store_dir), args.start, args.end)
     if not months:
         raise SystemExit(
-            f"No months in [{args.start}, {args.end}] under {args.mosaic_dir}"
+            f"No months in [{args.start}, {args.end}] under {args.store_dir}"
         )
 
     for ym, md in months:

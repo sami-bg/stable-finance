@@ -56,7 +56,7 @@ src/stable_finance/
     universe.py            which names the data can price at all: quoted, and
                            present often enough to estimate
     datasets/market1t/     Market-1T's one pipeline, a module per step:
-                           spec, ingest, mosaic, views, daystore,
+                           spec, ingest, views, daystore, store,
                            industry, tables
     datasets/alpaca/       S&P 500 OHLCV bars from Alpaca, a month at a time:
                            spec (schema, membership, reader), download, audit
@@ -1013,24 +1013,22 @@ US-equity dataset's full pipeline, a module per step:
 | Module | Step |
 |---|---|
 | `spec` | its nine-column schema, NYSE calendar with holiday file, clock (`Timeline`), and store locations, local or Hugging Face |
-| `ingest` | raw Polygon parquet to the sparse MDS mosaic, one range or every month, and the Fama-French industry map |
-| `mosaic` | the MDS mosaic: reader, sparse-to-dense, date-ordered copy |
+| `ingest` | raw Polygon parquet to a store per month, one range or every month, and the Fama-French industry map |
 | `views` | sessions to model inputs: grid rebuild, views, evaluation panels and their cache, training cells |
-| `daystore` | the day-major store, its labels and objective caches, and market data and returns read from it |
+| `daystore` | one trading day's record, its labels and objective caches, and market data and returns read from days |
+| `store` | `Market1TStore`: many days in one pack, with one ticker vocabulary |
 | `tables` | monthly cross-section tables of the targets |
 
-The commands run it in order: `sf-shard-months` and `sf-write-mds` (raw
-parquet to sparse MDS), `sf-densify` (sparse to dense sessions),
-`sf-build-targets` (monthly anchor tables), `sf-daystore` (dense MDS to the
-day-major store), `sf-industry-map` ((month, ticker) to FF49) and
-`sf-reshard` (a date-ordered copy of a month). Each takes its default paths
-from the environment (`RAW_DATA_DIR`, `METADATA_PATH`, `MOSAIC_DIR`,
-`HOLIDAY_CSV`, `DAYSTORE_DIR`, ...). MosaicML Streaming is the mosaic's
-backend (`uv sync --extra mds`).
+`sf-shard-months` writes a `Market1TStore` per month from raw Polygon parquet
+(`sf-ingest` does one range, or `--risk-factors`). From those stores,
+`sf-build-targets` builds the monthly anchor tables and `sf-industry-map`
+writes (month, ticker) to FF49. Each takes its default paths from the
+environment (`RAW_DATA_DIR`, `METADATA_PATH`, `HOLIDAY_CSV`,
+`MARKET1T_STORE_DIR`, ...).
 
 ```bash
-sf-daystore --mosaic-dir /data/market/mds_dense --out-dir /data/market/days \
-  --start 2023-01 --end 2023-12 --holiday-csv market_holidays.csv --workers 8
+sf-shard-months --base-path /data/market/raw --output /data/market/stores \
+  --start 2023-01 --end 2023-12 --holiday-csv market_holidays.csv --n-writers 8
 ```
 
 **The clock.** `market1t_timeline()` is Market-1T's one description of time:
@@ -1041,12 +1039,16 @@ stored day is checked against it by `check_chronology`, which refuses a day
 whose rows, origin or decisions disagree with the clock, or that holds data
 before a name's first row.
 
-**The day store** holds one record per trading day: the whole cross-section
-as a channel-major `(tickers, channels, rows)` float32 memmap, with the
-forward targets and every cross-sectional transform precomputed at every
-anchor. A training cell, K stocks at one (date, anchor, resolution), is then
-K contiguous slices of one file, and `views` turns it into normalized views
-in one vectorized pass.
+**A stored day** holds the whole cross-section as one `(rows, channels)`
+float32 series per ticker, compressed in chunks of 4096 rows, with the forward
+targets, every cross-sectional transform, the quotes and the last traded VWAP
+precomputed at every anchor. A training cell, K stocks at one (date, anchor,
+resolution), decodes only the chunks its window touches, and `views` turns it
+into normalized views in one vectorized pass. Evaluation reads the arrays at
+the anchors and decodes nothing. `DayRecord(path)` opens a day of its own
+directory and `Market1TStore.open(root).day(i)` one of a store; both read the
+same way, and day records written before compression (the published Hub store)
+still open.
 
 **Labels are objectives, and caches are only caches.** An `Objective` names
 everything that defines a label: target families, horizons, the measurement

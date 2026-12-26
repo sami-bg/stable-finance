@@ -1,32 +1,25 @@
-"""Market-1T's raw files in: Polygon parquet to the sparse mosaic, and the industry map.
+"""Market-1T's raw files in: Polygon parquet to the ``SeriesPack`` stores, and the industry map.
 
-INGEST. Market-1T ingestion: Polygon snapshot parquet to the sparse MDS mosaic, one range or every month.
-
-INGEST. Market-1T ingestion: Polygon snapshot parquet to the sparse MDS mosaic.
-
-Each MDS sample is one date-ticker observation: all sparse rows for a given
-ticker on a given date, stored as variable-length ndarray columns. Output is
-organized by calendar period (month or quarter) with a strong shuffle within
-each period.  Output directory structure: ``{out_base}/{year}/{MM}/``.
+INGEST. Polygon snapshot parquet to one
+:class:`~stable_finance.dataset.datasets.market1t.store.Market1TStore` per
+calendar period (month or quarter), at ``{out_base}/{year}/{MM}/``. Every
+ticker-day is rebuilt onto the session's grid (forward- and zero-filled), and
+each day's targets and arrays at the anchors are computed with it. One day is
+in memory at a time.
 
 Usage:
-    # Normal MDS conversion:
-    python -m stable_finance.dataset.datasets.market1t.ingest --start 2023-01 --end 2023-02 \
-        --cal-freq mnth --metadata
+    # One range of months:
+    sf-ingest --start 2023-01 --end 2023-02 --metadata
 
     # Risk factor extraction (separate invocation):
-    python -m stable_finance.dataset.datasets.market1t.ingest --start 2023-01 --end 2023-12 \
-        --risk-factors IWM
+    sf-ingest --start 2023-01 --end 2023-12 --risk-factors IWM
 
-The record layout is :data:`~stable_finance.dataset.datasets.market1t.mosaic.MDS_COLUMNS`.
+MONTHLY DRIVER. Convert every month of raw Polygon snapshots, resumably and in parallel.
 
-MONTHLY DRIVER. Convert every month of raw Polygon snapshots to MDS, resumably and in parallel.
-
-The month-level driver over ``market1t.ingest``: discovers every ``YYYY/MM``
-directory under the raw root (or takes an explicit list / range), skips
-months whose output already holds an index (so a re-run after a crash only
-does the remainder; ``--force`` re-shards them), runs ``GROUP_SIZE`` months
-at a time as separate processes, and keeps one log per month.
+Discovers every ``YYYY/MM`` directory under the raw root (or takes an explicit
+list / range), skips months whose store is complete (so a re-run after a crash
+only does the remainder; ``--force`` rebuilds them), runs ``GROUP_SIZE``
+months at a time as separate processes, and keeps one log per month.
 
 Usage:
     sf-shard-months                      # all months
@@ -34,16 +27,14 @@ Usage:
     sf-shard-months --start 2015-01 --end 2019-12
     sf-shard-months --group-size 4 --force
 
-Paths come from the flags or the environment: RAW_DATA_DIR, MOSAIC_DIR,
-METADATA_PATH, HOLIDAY_CSV. The output is the SPARSE tick layout;
-``densify`` turns it into the dense sessions training reads, and
-``daystore`` regroups those by day.
+Paths come from the flags or the environment: RAW_DATA_DIR,
+MARKET1T_STORE_DIR, METADATA_PATH, HOLIDAY_CSV.
 
 INDUSTRY MAP. Per-month ticker -> Fama-French 49 industry map, for same-industry pairing.
 
 One row per (month, ticker) with the firm's FF49 code, joined through the
-point-in-time gvkey link (industry membership is monthly, so no mosaic scan
-is needed). Built over EVERY month the mosaic holds so no sweep, eval or
+point-in-time gvkey link (industry membership is monthly, so no scan of
+the ticks is needed). Built over EVERY month the dataset holds so no sweep, eval or
 ad-hoc month can fall outside it -- the map is built once.
 
 Sources (paths are arguments; the files themselves live with the consumer):
@@ -82,7 +73,7 @@ Output parquet columns: month (str YYYY-MM), ticker (str), ff49 (int16,
 always >= 0 -- unmapped tickers are simply absent).
 
 Usage (from a consumer repo that keeps the source files under data/):
-    python -m stable_finance.dataset.datasets.market1t.industry \\
+    sf-industry-map \\
         --funda data/compustat_funda_sich.csv.gz \\
         --siccodes data/ff_raw/Siccodes49.txt \\
         --gvkey-link /data/lab/market-text-data/gvkey_ticker_history.parquet \\
@@ -95,31 +86,35 @@ import argparse
 import datetime
 import json
 import os
-import random
 import re
 import subprocess
 import sys
 from calendar import monthrange
 from collections import defaultdict
+from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from streaming import MDSWriter
 from tqdm import tqdm
 
-from stable_finance.dataset.datasets.market1t.mosaic import (
-    MDS_COLUMNS,
-    flush_observations,
+from stable_finance.dataset.datasets.market1t.daystore import (
+    DEFAULT_CHUNK_LEN,
+    DEFAULT_COMPRESSION,
+    DayArrays,
+    build_day,
 )
+from stable_finance.dataset.datasets.market1t.industry import IndustryLookup
 from stable_finance.dataset.datasets.market1t.spec import (
     MARKET_SCHEMA,
     MarketSchedule,
+    Timeline,
+    as_timeline,
     timeline_bounds_est,
 )
+from stable_finance.dataset.datasets.market1t.store import Market1TStore, is_store
 from stable_finance.dataset.datasets.market1t.views import sparse_to_dense_grid
-
 
 # ── ingest ───────────────────────────────────────────────────────────────────
 
@@ -127,12 +122,12 @@ FEATURE_COLUMNS = list(MARKET_SCHEMA.columns)
 
 TARGET_COLUMNS = ["ticker", "ts_interval"] + FEATURE_COLUMNS
 
-# Buffer flush threshold: number of partitions to accumulate before shuffling and writing
-BUFFER_FLUSH_PARTITIONS = 200
+_FFILL_INDICES = MARKET_SCHEMA.forward_fill_indices
+_ZEROFILL_INDICES = MARKET_SCHEMA.zero_fill_indices
 
 DEFAULT_METADATA_PATH = os.environ.get("METADATA_PATH")
 DEFAULT_RAW_DATA_DIR = os.environ.get("RAW_DATA_DIR")
-DEFAULT_MOSAIC_DIR = os.environ.get("MOSAIC_DIR", None)
+DEFAULT_STORE_DIR = os.environ.get("MARKET1T_STORE_DIR", None)
 DEFAULT_RISK_FACTOR_DIR = os.environ.get("RISK_FACTOR_DIR", None)
 
 
@@ -238,6 +233,71 @@ def _period_discovery_range(year: int, mm: str, cal_freq: str) -> tuple[str, str
     return (f"{year}-{start_month:02d}", f"{year}-{mm}")
 
 
+def day_partitions(day_dir: Path) -> list[tuple[int, Path]]:
+    """``(partition_id, parquet)`` of one raw trading day, in name order."""
+    return [
+        (int(part.name.split("=", 1)[1]), part / "0.parquet")
+        for part in sorted(day_dir.iterdir())
+        if part.name.startswith("partition=") and (part / "0.parquet").is_file()
+    ]
+
+
+def read_raw_day(
+    date: str,
+    partitions: list[tuple[int, Path]],
+    timeline: Timeline,
+    ticker_filter: dict[tuple[str, int], set[str]] | None = None,
+    *,
+    progress: Callable[[], object] = lambda: None,
+) -> list[dict]:
+    """One raw day as dense records, a ticker each, on ``timeline``'s grid.
+
+    ``ticker_filter`` (:func:`load_metadata_filter`) keeps only the tickers it
+    lists for the day's partitions. A ticker with no complete row is dropped.
+    """
+    ts_open, ts_close = timeline.bounds(date)
+    records: list[dict] = []
+    for partition_id, path in partitions:
+        progress()
+        valid = None
+        if ticker_filter is not None:
+            valid = ticker_filter.get((date, partition_id))
+            if not valid:
+                continue
+        df = pd.read_parquet(path, columns=TARGET_COLUMNS)
+        if valid is not None:
+            df = df[df["ticker"].isin(valid)]
+        for ticker, group in df.groupby("ticker", sort=False):
+            group = group.sort_values("ts_interval")
+            features = group[FEATURE_COLUMNS].to_numpy(dtype=np.float32)
+            if np.isinf(features).any():
+                raise ValueError(f"inf in features for {ticker} on {date}")
+            dense = sparse_to_dense_grid(
+                ts_sec=_seconds(group["ts_interval"]),
+                features=features,
+                ts_open_sec=ts_open,
+                ts_close_sec=ts_close,
+                ffill_indices=_FFILL_INDICES,
+                zerofill_indices=_ZEROFILL_INDICES,
+                dtype=np.float32,
+                bar_seconds=timeline.bar_seconds,
+            )
+            if dense is not None:
+                records.append(
+                    {
+                        "ticker": str(ticker),
+                        "date": date,
+                        "grid_start": int(dense[0][0]),
+                        "features": dense[1],
+                    }
+                )
+    return records
+
+
+def _seconds(nanoseconds: pd.Series) -> np.ndarray:
+    return nanoseconds.to_numpy(dtype=np.int64) // 1_000_000_000
+
+
 def discover_and_convert_period(
     base_path: Path,
     out_base: Path,
@@ -246,6 +306,9 @@ def discover_and_convert_period(
     ticker_filter: dict[tuple[str, int], set[str]] | None = None,
     pbar_position: int = 0,
     schedule: MarketSchedule | None = None,
+    *,
+    compression: str | None = DEFAULT_COMPRESSION,
+    chunk_len: int = DEFAULT_CHUNK_LEN,
 ) -> tuple[int, int, int]:
     """Discover trading days, scan partitions, and convert one period.
 
@@ -254,126 +317,93 @@ def discover_and_convert_period(
     """
     year, mm = period_key
     disc_start, disc_end = _period_discovery_range(year, mm, cal_freq)
-    trading_days = discover_trading_days(base_path, disc_start, disc_end)
-
-    if schedule is not None:
-        trading_days = [(d, p) for d, p in trading_days if not schedule.is_closed(d)]
-
-    # Scan partitions for this period's trading days
-    entries: list[tuple[str, int, Path]] = []
-    for date_str, day_dir in trading_days:
-        for part_dir in sorted(day_dir.iterdir()):
-            partition_id = int(part_dir.name.split("=", 1)[1])
-            entries.append((date_str, partition_id, part_dir / "0.parquet"))
-    random.shuffle(entries)
-
-    n_obs = convert_period(out_base, period_key, entries, ticker_filter, pbar_position)
-    return (len(trading_days), len(entries), n_obs)
+    timeline = as_timeline(schedule)
+    days = {
+        date: day_partitions(day_dir)
+        for date, day_dir in discover_trading_days(base_path, disc_start, disc_end)
+        if timeline.is_open(date)
+    }
+    n_obs = convert_period(
+        out_base,
+        period_key,
+        days,
+        ticker_filter,
+        pbar_position,
+        schedule=timeline,
+        compression=compression,
+        chunk_len=chunk_len,
+    )
+    return (len(days), sum(map(len, days.values())), n_obs)
 
 
 def convert_period(
     out_base: Path,
     period_key: tuple[int, str],
-    entries: list[tuple[str, int, Path]],
+    days: dict[str, list[tuple[int, Path]]],
     ticker_filter: dict[tuple[str, int], set[str]] | None = None,
     pbar_position: int = 0,
+    *,
+    schedule=None,
+    compression: str | None = DEFAULT_COMPRESSION,
+    chunk_len: int = DEFAULT_CHUNK_LEN,
 ) -> int:
-    """Convert one period of data to MDS format.
+    """Write one period's ``Market1TStore``; returns its ticker-days.
 
-    Each partition file is read, optionally filtered by metadata, grouped by
-    ticker, and each ticker group becomes one MDS observation with
-    variable-length ndarray columns.
+    ``days`` maps each date to its :func:`day_partitions`. A dense day is a
+    few GB and a month of them does not fit in memory, so each is read, built,
+    written and dropped before the next is read. A period in which no ticker
+    trades writes nothing.
     """
-    if not entries:
-        return 0
-
     year, mm = period_key
-    out_dir = out_base / str(year) / mm
-    out_dir.mkdir(parents=True, exist_ok=True)
+    timeline = as_timeline(schedule)
+    with tqdm(
+        total=sum(map(len, days.values())),
+        desc=f"{year}/{mm}",
+        unit="part",
+        position=pbar_position,
+        leave=True,
+    ) as pbar:
+        saw_day = False
 
-    total_obs = 0
-    buffer: list[dict] = []
-    partitions_in_buffer = 0
-    label = f"{year}/{mm}"
+        def _stream() -> Iterator[DayArrays]:
+            nonlocal saw_day
+            for day in _build_days(days, timeline, ticker_filter, pbar.update):
+                saw_day = True
+                yield day
+                del day
 
-    with MDSWriter(
-        out=str(out_dir),
-        columns=MDS_COLUMNS,
-        compression="zstd",
-        exist_ok=True,
-    ) as writer:
-        pbar = tqdm(
-            total=len(entries),
-            desc=label,
-            unit="part",
-            position=pbar_position,
-            leave=True,
-        )
+        try:
+            store = Market1TStore.write(
+                out_base / str(year) / mm,
+                _stream(),
+                compression=compression,
+                chunk_len=chunk_len,
+                overwrite=True,
+            )
+        except ValueError as exc:
+            if not saw_day and str(exc) == "no days to write":
+                return 0
+            raise
+    return store.num_series
 
-        for date_str, partition_id, path in entries:
-            if ticker_filter is not None:
-                valid_tickers = ticker_filter.get((date_str, partition_id), set())
-                if not valid_tickers:
-                    pbar.update(1)
-                    continue
-                df = pd.read_parquet(path, columns=TARGET_COLUMNS)
-                df = df[df["ticker"].isin(valid_tickers)]
-            else:
-                df = pd.read_parquet(path, columns=TARGET_COLUMNS)
 
-            for ticker, group in df.groupby("ticker", sort=False):
-                group = group.sort_values("ts_interval")
+def _build_days(days, timeline, ticker_filter, progress) -> Iterator[DayArrays]:
+    """Each day's arrays in date order, holding none of them once taken."""
+    for date in sorted(days):
+        day = _build_raw_day(date, days[date], timeline, ticker_filter, progress)
+        if day is not None:
+            yield day
+        del day
 
-                # Convert ts_interval from nanoseconds to seconds as int32
-                ts_sec = (group["ts_interval"].to_numpy() / 1e9).astype(np.int64)
-                assert ts_sec.max() <= np.iinfo(np.int32).max, (
-                    f"ts overflow: {ts_sec.max()} > {np.iinfo(np.int32).max} "
-                    f"for {ticker} on {date_str}"
-                )
-                ts_sec = ts_sec.astype(np.int32)
 
-                # Build features array (N, 9) as float32
-                features = group[FEATURE_COLUMNS].to_numpy().astype(np.float32)
-                assert not np.any(np.isinf(features)), (
-                    f"inf in features for {ticker} on {date_str}"
-                )
-
-                buffer.append(
-                    {
-                        "ticker": str(ticker),
-                        "date": date_str,
-                        "ts_interval": ts_sec,
-                        "features": features,
-                    }
-                )
-
-            partitions_in_buffer += 1
-            pbar.update(1)
-            pbar.set_postfix(obs=f"{total_obs:,}", buf=partitions_in_buffer)
-
-            if partitions_in_buffer >= BUFFER_FLUSH_PARTITIONS:
-                total_obs += flush_observations(buffer, writer)
-                pbar.set_postfix(obs=f"{total_obs:,}")
-                buffer = []
-                partitions_in_buffer = 0
-
-        # Flush remainder
-        if buffer:
-            total_obs += flush_observations(buffer, writer)
-            pbar.set_postfix(obs=f"{total_obs:,}", flush="final")
-
-        pbar.close()
-
-    return total_obs
+def _build_raw_day(date, partitions, timeline, ticker_filter, progress):
+    records = read_raw_day(date, partitions, timeline, ticker_filter, progress=progress)
+    return build_day(records, date, timeline) if records else None
 
 
 # ---------------------------------------------------------------------------
 # Risk factor extraction
 # ---------------------------------------------------------------------------
-
-# Column indices for fill logic (same as streaming_dataset.py)
-_FFILL_INDICES = MARKET_SCHEMA.forward_fill_indices
-_ZEROFILL_INDICES = MARKET_SCHEMA.zero_fill_indices
 
 
 def discover_ticker_partitions(day_dir: Path, tickers: list[str]) -> dict[str, int]:
@@ -466,11 +496,7 @@ def convert_risk_factors(
 
             df = df.sort_values("ts_interval")
 
-            # Convert ts_interval from nanoseconds to seconds
-            ts_sec = (df["ts_interval"].to_numpy() / 1e9).astype(np.int64)
-            assert ts_sec.max() <= np.iinfo(np.int32).max
-            ts_sec = ts_sec.astype(np.int32)
-
+            ts_sec = _seconds(df["ts_interval"])
             features = df[FEATURE_COLUMNS].to_numpy().astype(np.float32)
 
             ts_open_sec, ts_close_sec = timeline_bounds_est(date_str)
@@ -530,7 +556,7 @@ def main(
     default_risk_factor_dir=None,
 ):
     parser = argparse.ArgumentParser(
-        description="Convert polygon snapshot data to MosaicML Streaming format."
+        description="Convert Polygon snapshot data to Market1TStore periods."
     )
     parser.add_argument(
         "--start",
@@ -572,7 +598,7 @@ def main(
         nargs="+",
         default=None,
         metavar="TICKER",
-        help="Extract risk factor data instead of MDS conversion. "
+        help="Extract risk factor data instead of converting the market. "
         "Provide one or more tickers (e.g. IWM SPY).",
     )
     parser.add_argument(
@@ -583,8 +609,12 @@ def main(
     parser.add_argument(
         "--holiday-csv",
         default=os.environ.get("HOLIDAY_CSV"),
-        help="Path to market_holidays.csv ($HOLIDAY_CSV). Closed days will be excluded from MDS conversion.",
+        help="Path to market_holidays.csv ($HOLIDAY_CSV). Closed days are skipped.",
     )
+    parser.add_argument(
+        "--compression", choices=("zstd", "lz4", "none"), default=DEFAULT_COMPRESSION
+    )
+    parser.add_argument("--chunk-len", type=int, default=DEFAULT_CHUNK_LEN)
     args = parser.parse_args(argv)
 
     base_path = Path(args.base_path)
@@ -611,9 +641,9 @@ def main(
         Path(args.output)
         if args.output
         else (
-            Path(default_output or DEFAULT_MOSAIC_DIR)
-            if (default_output or DEFAULT_MOSAIC_DIR)
-            else base_path.parent / (base_path.name + "_mosaic_" + args.cal_freq)
+            Path(default_output or DEFAULT_STORE_DIR)
+            if (default_output or DEFAULT_STORE_DIR)
+            else base_path.parent / (base_path.name + "_pack_" + args.cal_freq)
         )
     )
 
@@ -636,13 +666,15 @@ def main(
     print(f"Metadata filter: {'enabled' if ticker_filter is not None else 'disabled'}")
     print(f"Periods: {len(period_keys)}")
     print(f"Parallel writers: {args.n_writers}")
-    print(
-        f"Buffer flush every {BUFFER_FLUSH_PARTITIONS} partitions (~20K observations)"
-    )
     for year, mm in period_keys:
         print(f"  {year}/{mm}")
     print()
 
+    layout = {
+        "compression": None if args.compression == "none" else args.compression,
+        "chunk_len": args.chunk_len,
+    }
+    failed = []
     # Each worker discovers its own trading days, scans partitions, and converts.
     if args.n_writers == 1:
         for period_key in period_keys:
@@ -654,6 +686,7 @@ def main(
                 ticker_filter,
                 pbar_position=0,
                 schedule=schedule,
+                **layout,
             )
             label = f"{period_key[0]}/{period_key[1]}"
             tqdm.write(
@@ -672,6 +705,7 @@ def main(
                     ticker_filter,
                     i,
                     schedule,
+                    **layout,
                 )
                 futures[fut] = period_key
 
@@ -683,8 +717,11 @@ def main(
                     tqdm.write(
                         f"{label} complete: {n_days} days, {n_parts:,} partitions, {n_obs:,} observations"
                     )
-                except Exception as e:
-                    tqdm.write(f"{label} FAILED: {e}")
+                except Exception as e:  # noqa: BLE001 - report and continue
+                    tqdm.write(f"{label} FAILED: {e!r}")
+                    failed.append(label)
+    if failed:
+        raise SystemExit(f"{len(failed)} period(s) failed: {' '.join(failed)}")
 
     print("\nAll done.")
 
@@ -707,15 +744,14 @@ def discover_months(raw_root: Path, start: str | None, end: str | None) -> list[
     return months
 
 
-def already_sharded(mosaic_dir: Path, ym: str) -> bool:
-    out = mosaic_dir / ym[:4] / ym[5:7]
-    return out.is_dir() and any(out.iterdir())
+def already_sharded(store_dir: Path, ym: str) -> bool:
+    return is_store(store_dir / ym[:4] / ym[5:7])
 
 
 def shard_command(
     ym: str,
     raw_root: Path,
-    mosaic_dir: Path,
+    store_dir: Path,
     metadata: str | None,
     holiday_csv: str | None,
 ) -> list[str]:
@@ -730,7 +766,7 @@ def shard_command(
         "--base-path",
         str(raw_root),
         "--output",
-        str(mosaic_dir),
+        str(store_dir),
         "--cal-freq",
         "mnth",
         "--n-writers",
@@ -747,7 +783,7 @@ def run(
     months: list[str],
     *,
     raw_root: Path,
-    mosaic_dir: Path,
+    store_dir: Path,
     log_dir: Path,
     metadata: str | None,
     holiday_csv: str | None,
@@ -757,14 +793,14 @@ def run(
 ) -> list[str]:
     """Shard ``months`` in groups; returns the months that failed."""
     log_dir.mkdir(parents=True, exist_ok=True)
-    mosaic_dir.mkdir(parents=True, exist_ok=True)
-    pending = [ym for ym in months if force or not already_sharded(mosaic_dir, ym)]
+    store_dir.mkdir(parents=True, exist_ok=True)
+    pending = [ym for ym in months if force or not already_sharded(store_dir, ym)]
     skipped = [ym for ym in months if ym not in pending]
     if skipped:
         log(f"Skipping {len(skipped)} already-sharded months: {' '.join(skipped)}")
     if not pending:
         log(
-            f"Nothing to do -- all {len(months)} months already present in {mosaic_dir}."
+            f"Nothing to do -- all {len(months)} months already present in {store_dir}."
         )
         return []
     log(f"Sharding {len(pending)} months in groups of {group_size}. Logs: {log_dir}")
@@ -774,21 +810,16 @@ def run(
         log(f"=== Group {i // group_size + 1}: {' '.join(group)} ===")
         procs = []
         for ym in group:
-            logf = open(log_dir / f"{ym}.log", "w")
-            procs.append(
-                (
-                    ym,
-                    logf,
-                    subprocess.Popen(
-                        shard_command(ym, raw_root, mosaic_dir, metadata, holiday_csv),
-                        stdout=logf,
-                        stderr=subprocess.STDOUT,
-                    ),
+            # The child holds its own copy of the log's descriptor.
+            with open(log_dir / f"{ym}.log", "w") as logf:
+                proc = subprocess.Popen(
+                    shard_command(ym, raw_root, store_dir, metadata, holiday_csv),
+                    stdout=logf,
+                    stderr=subprocess.STDOUT,
                 )
-            )
-        for ym, logf, proc in procs:
+            procs.append((ym, proc))
+        for ym, proc in procs:
             rc = proc.wait()
-            logf.close()
             if rc == 0:
                 log(f"  [{ym}] OK")
             else:
@@ -814,13 +845,13 @@ def shard_main(argv=None) -> int:
         required=not os.environ.get("RAW_DATA_DIR"),
     )
     p.add_argument(
-        "--mosaic-dir",
-        default=os.environ.get("MOSAIC_DIR"),
-        required=not os.environ.get("MOSAIC_DIR"),
+        "--store-dir",
+        default=os.environ.get("MARKET1T_STORE_DIR"),
+        required=not os.environ.get("MARKET1T_STORE_DIR"),
     )
     p.add_argument("--metadata", default=os.environ.get("METADATA_PATH"))
     p.add_argument("--holiday-csv", default=os.environ.get("HOLIDAY_CSV"))
-    p.add_argument("--log-dir", default=None, help="default: <mosaic-dir>/.shard_logs")
+    p.add_argument("--log-dir", default=None, help="default: <store-dir>/.shard_logs")
     p.add_argument("--start", default=None)
     p.add_argument("--end", default=None)
     p.add_argument(
@@ -828,15 +859,15 @@ def shard_main(argv=None) -> int:
     )
     p.add_argument("--force", action="store_true")
     args = p.parse_args(argv)
-    raw_root, mosaic_dir = Path(args.raw_dir), Path(args.mosaic_dir)
+    raw_root, store_dir = Path(args.raw_dir), Path(args.store_dir)
     months = list(args.months) or discover_months(raw_root, args.start, args.end)
     if not months:
         raise SystemExit(f"No months to shard under {raw_root}.")
     failed = run(
         months,
         raw_root=raw_root,
-        mosaic_dir=mosaic_dir,
-        log_dir=Path(args.log_dir) if args.log_dir else mosaic_dir / ".shard_logs",
+        store_dir=store_dir,
+        log_dir=Path(args.log_dir) if args.log_dir else store_dir / ".shard_logs",
         metadata=args.metadata,
         holiday_csv=args.holiday_csv,
         group_size=args.group_size,
@@ -994,6 +1025,11 @@ def industry_main(argv=None) -> int:
         default=os.environ.get("INDUSTRY_MAP"),
         required=not os.environ.get("INDUSTRY_MAP"),
     )
+    p.add_argument(
+        "--lookup-dir",
+        default=None,
+        help="the compiled lookup table (default: <out> with suffix .lookup)",
+    )
     p.add_argument("--first-month", default=FIRST_MONTH)
     p.add_argument("--last-month", default=LAST_MONTH)
     args = p.parse_args(argv)
@@ -1007,9 +1043,11 @@ def industry_main(argv=None) -> int:
     path = Path(args.out)
     path.parent.mkdir(parents=True, exist_ok=True)
     out.to_parquet(path, index=False, compression="zstd")
+    lookup_dir = Path(args.lookup_dir or path.with_suffix(".lookup"))
+    IndustryLookup.from_parquet(path, lookup_dir, overwrite=True)
     per_month = out.groupby("month").size()
     print(
-        f"wrote {len(out)} rows over {out.month.nunique()} months -> {path}\n"
+        f"wrote {len(out)} rows over {out.month.nunique()} months -> {path}, {lookup_dir}\n"
         f"  tickers/month min/med/max = "
         f"{per_month.min()}/{int(per_month.median())}/{per_month.max()}\n"
         f"  file size = {path.stat().st_size / 1048576:.1f} MB"
