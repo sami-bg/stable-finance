@@ -57,7 +57,7 @@ src/stable_finance/
                            present often enough to estimate
     datasets/market1t/     Market-1T's one pipeline, a module per step:
                            spec, ingest, views, daystore, store,
-                           industry, tables
+                           sampler, reducer, industry, tables
     datasets/alpaca/       S&P 500 OHLCV bars from Alpaca, a month at a time:
                            spec (schema, membership, reader), download, audit
     datasets/wrds_costs/   what each US stock-day cost to trade (spreads in bp
@@ -1017,6 +1017,8 @@ US-equity dataset's full pipeline, a module per step:
 | `views` | sessions to model inputs: grid rebuild, views, evaluation panels and their cache, training cells |
 | `daystore` | one trading day's record, its labels and objective caches, and market data and returns read from days |
 | `store` | `Market1TStore`: many days in one pack, with one ticker vocabulary |
+| `sampler` | training cells of a store: K stocks at one (day, anchor, resolution), in an order that keeps few days open and resumes anywhere |
+| `reducer` | cells to normalized views in torch, on the GPU when there is one |
 | `tables` | monthly cross-section tables of the targets |
 
 `sf-shard-months` writes a `Market1TStore` per month from raw Polygon parquet
