@@ -1,8 +1,8 @@
 """One Market-1T month as a compact, reusable evaluation cache.
 
-The day store ships each trading day as a compressed ``(tickers, 9, 23400)``
-second-by-second array -- about 70 MB compressed and 600 MB unpacked -- so a
-month unpacked is larger than a laptop's free disk. Every experiment here
+The published day store ships each trading day as a compressed ``(tickers, 9,
+23400)`` second-by-second array -- about 70 MB compressed and 600 MB unpacked
+-- so a month unpacked is larger than a laptop's free disk. Every experiment here
 needs only what is known AT the 78 five-minute decisions: the realized forward
 returns the store already carries, the quotes at the decision and on arrival,
 and a handful of causal features. So the month is streamed one day at a time:
@@ -23,7 +23,7 @@ session's average so far, and the realized volatility of the last 30
 minutes. Returns are the store's: between 60-second forward VWAPs, starting
 strictly after the decision.
 
-    uv run --extra hf --extra mds --extra experiments python -m experiments.month_cache 2020-08
+    uv run --extra hf --extra experiments python -m experiments.month_cache 2020-08
 
 Set ``STABLE_FINANCE_CACHE`` to choose where the download and the cache live.
 """
@@ -109,11 +109,14 @@ def _ratio_return(now: np.ndarray, then: np.ndarray) -> np.ndarray:
 def decision_features(record: DayRecord) -> np.ndarray:
     """``(anchors, tickers, features)`` causal features at each decision."""
     schema = record.schema
-    take = lambda role: np.asarray(
-        record.features[:, schema.role_index(role), :], dtype=np.float32
+    roles = ("bid_price", "ask_price", "bid_size", "ask_size", "volume")
+    session = record.window(
+        np.arange(record.n_tickers),
+        0,
+        record.rows,
+        channels=[schema.role_index(role) for role in roles],
     )
-    bid, ask = take("bid_price"), take("ask_price")
-    bid_size, ask_size, volume = take("bid_size"), take("ask_size"), take("volume")
+    bid, ask, bid_size, ask_size, volume = session.transpose(1, 0, 2)
     live = np.arange(record.rows)[None, :] >= record.first_row[:, None]
     quoted = live & np.isfinite(bid) & np.isfinite(ask) & (bid > 0) & (ask >= bid)
     mid = np.where(quoted, (bid + ask) / 2, np.nan).astype(np.float32)
@@ -164,7 +167,7 @@ def decision_features(record: DayRecord) -> np.ndarray:
 
 
 def build_day(date: str, out: Path) -> Path:
-    """Unpack one day, cache what the experiments need, delete the unpack."""
+    """Read one day, cache what the experiments need, delete anything unpacked."""
     target = out / f"{date}.npz"
     if target.is_file():
         return target

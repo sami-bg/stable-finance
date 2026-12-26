@@ -28,13 +28,13 @@ Only the months a caller asks for are downloaded, so pointing a one-month eval
 at a multi-month repo fetches one month.
 
 The cache is ``$STABLE_FINANCE_CACHE`` (default ``~/.cache/stable-finance``),
-one real directory per repo rather than the Hub's symlinked blob cache: the
-day store decompresses ``features.npy`` in place beside its ``.zst``, and that
-needs a directory the reader owns. Downloads are resumable and a second call
+one real directory per repo rather than the Hub's symlinked blob cache: a
+version 1 day store decompresses ``features.npy`` in place beside its
+``.zst``, and that needs a directory the reader owns. Downloads are resumable and a second call
 for the same months is a metadata check.
 
-Keep ``<subdir>`` named like the local store (``1Hz_mosaic_mnth``,
-``1Hz_daystore``, ...): :func:`infer_period_frequency` reads the frequency off
+Keep ``<subdir>`` named like the local store (``1Hz_daystore``,
+``1Hz_pack_mnth``, ...): :func:`infer_period_frequency` reads the frequency off
 the root's name, and the resolved path ends in ``<subdir>``.
 
 MONTH DIRECTORIES. Months of a store that hold samples.
@@ -59,7 +59,6 @@ from stable_finance.dataset.anchors import (
     AnchorSpec,
 )
 from stable_finance.dataset.schema import FeatureSchema
-
 
 # ── spec ─────────────────────────────────────────────────────────────────────
 
@@ -345,7 +344,7 @@ class Timeline:
         }
 
     @classmethod
-    def from_dict(cls, value: dict, *, calendar=None) -> "Timeline":
+    def from_dict(cls, value: dict, *, calendar=None) -> Timeline:
         """Inverse of :meth:`to_dict`; ``calendar`` supplies the holiday file.
 
         The calendar is recorded by kind only -- its holiday file is a path on
@@ -395,7 +394,7 @@ class Timeline:
 
         return isinstance(self.calendar, Market1TCalendar)
 
-    def same_clock(self, other: "Timeline", dates) -> bool:
+    def same_clock(self, other: Timeline, dates) -> bool:
         """Do two timelines stamp the same rows and decisions on ``dates``?
 
         The condition for combining two datasets -- a risk factor beside the
@@ -475,7 +474,7 @@ class Month:
             raise ValueError(f"invalid calendar month: {self.year}-{self.month}")
 
     @classmethod
-    def parse(cls, value: "Month | str") -> "Month":
+    def parse(cls, value: Month | str) -> Month:
         if isinstance(value, cls):
             return value
         try:
@@ -494,7 +493,7 @@ class Month:
             self.year, self.month, calendar.monthrange(self.year, self.month)[1]
         )
 
-    def offset(self, count: int) -> "Month":
+    def offset(self, count: int) -> Month:
         ordinal = self.year * 12 + self.month - 1 + count
         year, zero_based_month = divmod(ordinal, 12)
         return Month(year, zero_based_month + 1)
@@ -649,14 +648,11 @@ def resolve_root(
 
 
 def month_dirs(root: Path, start: str, end: str) -> list[tuple[str, Path]]:
-    """Months in range that actually hold samples.
+    """Months in range that actually hold samples: a store, or day records.
 
-    A SAMPLE-LESS MONTH IS SKIPPED, NOT FAILED. Some month directories carry a
-    valid index.json declaring zero shards -- 2007-12 and 2025-01..03 in the
-    current dataset, the boundaries of what was ingested. LocalDataset raises
-    IndexError deep inside its Spanner on those rather than reporting an empty
-    dataset, so they have to be filtered here or a fan-out over months dies on
-    its edges.
+    A SAMPLE-LESS MONTH IS SKIPPED, NOT FAILED. 2007-12 and 2025-01..03, the
+    boundaries of what was ingested, have directories but no trading days, and
+    a fan-out over months should not die on its edges.
     """
     import json
 
@@ -666,11 +662,13 @@ def month_dirs(root: Path, start: str, end: str) -> list[tuple[str, Path]]:
             ym = f"{year_dir.name}-{month_dir.name}"
             if not (start <= ym <= end):
                 continue
+            if (month_dir / "pack" / "_index" / "meta.json").is_file():
+                out.append((ym, month_dir))
+                continue
             index = month_dir / "index.json"
             if not index.is_file():
                 continue
-            shards = json.loads(index.read_text()).get("shards") or []
-            if not shards or not sum(s.get("samples", 0) for s in shards):
+            if not json.loads(index.read_text()).get("days"):
                 print(f"{ym}: no samples, skipping", flush=True)
                 continue
             out.append((ym, month_dir))

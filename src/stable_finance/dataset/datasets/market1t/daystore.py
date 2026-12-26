@@ -1,45 +1,22 @@
-"""The day-major store: whole cross-sections by day, their labels, and the market data and returns read from them.
+"""The day-major store: day builders, thin legacy v1 daystore reader, and evaluation inputs.
 
-DAYSTORE. Day-major storage of the dense panel: one record per trading day.
+DAYSTORE. Day-major representation of the dense panel: one record per trading day.
 
-WHY A SECOND LAYOUT. The MDS mosaic stores one TICKER-DAY per record, shuffled
-within a month. That is the right unit for an i.i.d. sampler and the wrong one
-for everything the project now trains: a cross-sectional CELL -- K stocks
-sharing one (date, anchor, resolution) window -- is K random records scattered
-over ~114 shards, each fetched, decoded and cropped on its own, plus a target
-lookup in a month-wide anchor table per stock. On pythia the loader gets six
-CPUs per H100 and that per-view work is what caps the GPU at ~60% busy.
+A cross-sectional CELL -- K stocks sharing one (date, anchor, resolution)
+window -- is the unit everything downstream trains on and evaluates. New stores
+are written as multi-day ``Market1TStore`` directories (``store.py``). This
+module provides the shared ``DayArrays`` / ``DayReader`` protocol, target and
+anchor-sidecar builders, objective caching, and ``DayRecord`` — a thin
+read-only reader for legacy version-1 ``{root}/{YYYY}/{MM}/{YYYY-MM-DD}/``
+day directories (``features.npy`` or ``features.npy.zst``) such as those on
+Hugging Face Hub.
 
-Here a trading day is the record. ``features.npy`` is the whole cross-section
-of that day as one memmap-able ``(tickers, channels, session_rows)`` float32
-array, dense and forward-filled EXACTLY as the dense mosaic stores it (see
-``densify.py``; nothing is re-derived from ticks), so a cell is K x C
-contiguous runs of one file and the read cost is the bytes of the views and
-nothing else. CHANNEL-MAJOR, unlike the mosaic's ``(rows, channels)`` record:
-the loader's aggregation reduces along time per channel, and with channels
-innermost every such reduction walked the whole window at a stride of nine
-(measured 8 ms of a 12.7 ms cell); with rows innermost it is a contiguous
-reduction and the ``(C, T)`` view the model wants needs no transpose. The forward targets at every 5-minute anchor -- raw and all four
-cross-sectional transforms -- are computed here, once, from the full
-cross-section that is in memory at write time, so training never touches the
-anchor tables and never recomputes a target. A pass over a training span is
-then a shuffle of (day, anchor, resolution, K tickers) draws with no ordering
-constraint from the storage, which is what "shuffle 6 or 12 months together"
-requires.
-
-THE RECORD, ``{root}/{YYYY}/{MM}/{YYYY-MM-DD}/``:
+LEGACY V1 RECORD, ``{root}/{YYYY}/{MM}/{YYYY-MM-DD}/``:
 
     meta.json          date, tickers (sorted), rows, open_tod, columns,
-                       anchors, types, horizons, dtype, version, schema,
-                       origin, timeline and objective
-    features.npy       (N, C, rows) float32. Row r is ``open_tod + r *
-                       bar_seconds`` seconds past ``origin`` (Market-1T: the
-                       standard 09:30 open). Rows before a ticker's
-                       first quote are NaN and are never inside a feasible
-                       window; ``first_row`` says where each ticker begins.
-    features.npy.zst   the same bytes, zstd, for the wire; a staging step
-                       decompresses it and keeps the raw one (``--no-raw``
-                       keeps only this copy on the archive host)
+                       anchors, types, horizons, dtype, version (1), schema,
+                       origin, timeline, objective
+    features.npy       (N, C, rows) float32 dense panel (or features.npy.zst)
     first_row.npy      (N,) int32, the trimmed grid's offset per ticker
     targets_raw.npy    (A, N, T, H) float32: anchor_targets per ticker
     targets_zscore.npy, targets_uniform.npy, targets_rank.npy
@@ -49,7 +26,7 @@ THE RECORD, ``{root}/{YYYY}/{MM}/{YYYY-MM-DD}/``:
 
     objectives/<key>/  the same target files for another objective (horizons,
                        execution window, price), cached on request; see
-                       ``DayRecord.objective_arrays``
+                       ``DayReader.objective_arrays``
 
 The stored ``targets_*`` are ONE objective's labels -- the record's
 ``default_objective`` -- kept because the loader needs them fast. They are a
@@ -57,26 +34,20 @@ cache, not the definition: any other objective is computed from the stored
 features on demand, and an objective's key says which definition a cached
 array holds.
 
-``{root}/{YYYY}/{MM}/index.json`` lists the month's days with their sizes so a
-span can be discovered and budgeted without opening a record.
+``{root}/{YYYY}/{MM}/index.json`` lists a legacy month's days with their sizes
+so a span can be discovered and budgeted without opening a record.
 
-INVARIANTS, checked by ``verify_day``: every ticker-day of the source month is
-present once; ``features[i, :, first_row[i]:].T`` is byte-identical to the
-dense mosaic record; ``targets_raw[:, i]`` equals ``anchor_targets`` of that record
-on the anchor grid; and the ``uniform`` transform equals what
-``AnchorTargetStats`` returns from a table built by ``build_targets`` on the
-same month (tests/test_daystore.py).
+VERSION 1 records, which the published Hub store holds, keep the features as
+one ``features.npy`` memmap (``features.npy.zst`` on the wire, unpacked once by
+``decompress_day``) and have none of the arrays at the anchors. They read the
+same, from the features. One written before the schema, timeline and objective
+fields existed is the Market-1T schema at 1 Hz, with its stored types and
+horizons at one-minute windows.
 
-A record written before the schema, timeline and objective fields existed
-reads exactly as it did: the Market-1T schema at 1 Hz, with its stored types
-and horizons at one-minute windows.
-
-WHAT IS NOT HERE. Extended hours (the dense mosaic is the regular session
-only, and so is this). Risk-factor channels, which stay in
-``1Hz_risk_factors``. The industry map, which is monthly and lives beside the
-mosaic (``ingest.build_industry_map``); :func:`market_from_days` joins it
-onto the decisions on request. Nothing consults the MDS index at read time: a consumer of this
-layout does not need ``streaming`` installed.
+WHAT IS NOT HERE. Extended hours: the store is the regular session only.
+Risk-factor channels, which stay in ``1Hz_risk_factors``. The industry map,
+which is monthly (``ingest.build_industry_map``); :func:`market_from_days`
+joins it onto the decisions on request.
 
 EVALUATION INPUTS. Evaluation inputs read from the dataset's stores, independent of any model.
 
@@ -100,17 +71,21 @@ set of rows, and :func:`to_grid` scatters flat rows onto the
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import shutil
-import tempfile
-import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from stable_datasets.storage import ReadStats, SeriesPackWriter
+from stable_datasets.storage.record_index import atomic_publish_dir
 
 from stable_finance.dataset.anchors import (
     DEFAULT_ANCHOR_SPEC,
@@ -118,15 +93,21 @@ from stable_finance.dataset.anchors import (
     AnchorSpec,
 )
 from stable_finance.dataset.characteristics import months_since_1926, trailing_from_days
-from stable_finance.dataset.datasets.market1t.industry import industry_codes
+from stable_finance.dataset.datasets.market1t.industry import (
+    IndustryLookup,
+    industry_codes,
+)
 from stable_finance.dataset.datasets.market1t.spec import (
-    MarketSchedule,
     Month,
     Timeline,
     as_timeline,
     is_hub,
     resolve_root,
     standard_open_est,
+)
+from stable_finance.dataset.datasets.market1t.views import (
+    last_traded_vwap,
+    trade_count_index,
 )
 from stable_finance.dataset.market import MarketData
 from stable_finance.dataset.objective import Objective, cross_section_transforms
@@ -138,16 +119,30 @@ from stable_finance.dataset.outcomes import (
 from stable_finance.dataset.schema import FeatureSchema, default_schema
 from stable_finance.evaluation.returns.contract import ForwardReturns
 
+if TYPE_CHECKING:
+    import torch
+
 # ── daystore ─────────────────────────────────────────────────────────────────
 
-FORMAT_VERSION = 1
-FEATURES = "features.npy"
+PACK_DIR = "pack"
+ANCHORS_MARKET = "anchors_market.npy"
+ANCHORS_EXEC = "anchors_exec.npy"
+DAY_SUMMARY = "day_summary.npy"
+PRIOR_VWAP = "prior_vwap.npy"
 OBJECTIVES = "objectives"
-FEATURES_ZST = "features.npy.zst"
 TRANSFORMS = ("zscore", "uniform", "rank")
+# Version 1 records only.
+FEATURES = "features.npy"
+FEATURES_ZST = "features.npy.zst"
+DEFAULT_COMPRESSION = "zstd"
+DEFAULT_CHUNK_LEN = 4096
+DEFAULT_DELAY_SECONDS = 5
+DEFAULT_DEPTH_SECONDS = 5
 # A ticker-day with fewer rows than this is excluded from every cross-section,
 # as build_targets excludes it (``len(res[1]) < 10``); its features are kept.
 MIN_ROWS = 10
+# Series decoded together by a pass over a whole day.
+_READ_BATCH = 64
 
 
 # ── discovery ────────────────────────────────────────────────────────────────
@@ -169,30 +164,26 @@ def discover_days(root: str | Path, date_start: str, date_end: str) -> list[Path
     presence means the month is complete) and falls back to a directory scan
     for a month that is still being written.
 
-    ``root`` may be a Hub spec (see :mod:`stable_finance.dataset.datasets.market1t.spec`). The
-    Hub copy ships ``features.npy.zst`` only, so each day in range is then
-    decompressed beside it, once.
+    ``root`` may be a Hub spec (see :mod:`stable_finance.dataset.datasets.market1t.spec`). A
+    version 1 Hub copy ships ``features.npy.zst`` only, so each such day in
+    range is then decompressed beside it, once.
     """
     hub = is_hub(root)
     start, end = str(date_start)[:10], str(date_end)[:10]
     root = resolve_root(root, start, end)
     out: list[Path] = []
-    cursor, last = Month.parse(start[:7]), Month.parse(end[:7])
-    while cursor <= last:
-        mdir = month_dir(root, cursor)
+    month, last = Month.parse(start[:7]), Month.parse(end[:7])
+    while month <= last:
+        mdir = month_dir(root, month)
         index = mdir / "index.json"
         if index.is_file():
             days = [d["date"] for d in json.loads(index.read_text())["days"]]
         elif mdir.is_dir():
-            days = sorted(
-                p.name
-                for p in mdir.iterdir()
-                if p.is_dir() and (p / "meta.json").is_file()
-            )
+            days = sorted(p.name for p in month_records(mdir))
         else:
             days = []
         out.extend(mdir / d for d in days if start <= d <= end)
-        cursor = cursor.offset(1)
+        month = month.offset(1)
     if not out:
         raise ValueError(
             f"No daystore days under {root} in [{date_start}, {date_end}]; "
@@ -200,90 +191,320 @@ def discover_days(root: str | Path, date_start: str, date_end: str) -> list[Path
         )
     if hub:
         for day in out:
-            decompress_day(day, remove_zst=False)
+            if (day / FEATURES_ZST).is_file():
+                decompress_day(day, remove_zst=False)
     return out
+
+
+def month_records(mdir: str | Path) -> list[Path]:
+    """The day records written directly under a month directory, by date."""
+    return sorted(
+        p for p in Path(mdir).iterdir() if p.is_dir() and (p / "meta.json").is_file()
+    )
+
+
+# ── arrays at the anchors ────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class DaySidecars:
+    """What evaluation reads of a day at its anchors, a few MB beside the pack."""
+
+    anchors_market: np.ndarray  # (A, N, C) float32
+    anchors_exec: np.ndarray | None  # (A, N, 4) float64, None without quotes
+    day_summary: np.ndarray  # (N, 2) float64: closing price, dollar volume
+    prior_vwap: np.ndarray  # (N, A) float32
+    exec_delay_seconds: int = DEFAULT_DELAY_SECONDS
+    exec_depth_seconds: int = DEFAULT_DEPTH_SECONDS
+
+
+def _reduce_finite(block: np.ndarray, how: str) -> np.ndarray:
+    """``mean``, ``min`` or ``max`` of the finite values on the last axis, else NaN."""
+    block = np.asarray(block, dtype=np.float64)
+    finite = np.isfinite(block)
+    if how == "mean":
+        value = np.where(finite, block, 0.0).sum(axis=-1) / np.maximum(
+            finite.sum(axis=-1), 1
+        )
+    elif how == "min":
+        value = np.where(finite, block, np.inf).min(axis=-1, initial=np.inf)
+    else:
+        value = np.where(finite, block, -np.inf).max(axis=-1, initial=-np.inf)
+    return np.where(finite.any(axis=-1), value, np.nan)
+
+
+def _arrival_row(anchor: int, delay_seconds: int, open_tod: int, bar: int) -> int:
+    """The first row at or after ``delay_seconds`` past an anchor."""
+    return -(-(int(anchor) + int(delay_seconds) - open_tod) // bar)
+
+
+def _quote_columns(schema: FeatureSchema) -> list[int]:
+    """Columns of bid and ask, then their sizes; empty without quotes."""
+    if not schema.has("bid_price", "ask_price"):
+        return []
+    roles = ["bid_price", "ask_price"]
+    if schema.has("bid_size", "ask_size"):
+        roles += ["bid_size", "ask_size"]
+    return [schema.role_index(r) for r in roles]
+
+
+def _arrival_quotes(
+    quotes: np.ndarray, first_row: np.ndarray, arrival: int, depth_rows: int
+) -> np.ndarray:
+    """``(N, 4)`` bid, ask and their sizes averaged over the last ``depth_rows`` rows.
+
+    ``quotes`` ``(N, 2 or 4, rows)`` holds the :func:`_quote_columns` with row 0
+    the session's first. NaN for a name not yet quoted, a size the schema
+    lacks, and an arrival off the session.
+    """
+    out = np.full((len(quotes), 4), np.nan)
+    if not 0 <= arrival < quotes.shape[2]:
+        return out
+    live = first_row <= arrival
+    out[live, :2] = quotes[live, :2, arrival]
+    if quotes.shape[1] == 4:
+        lo = max(arrival + 1 - depth_rows, 0)
+        out[:, 2:] = _reduce_finite(quotes[:, 2:, lo : arrival + 1], "mean")
+    return out
+
+
+def _closes_and_dollars(features: np.ndarray, schema: FeatureSchema) -> np.ndarray:
+    """``(N, 2)``: each name's last price of the day, and its dollar volume over it."""
+    n, _, rows = features.shape
+    take = lambda role: np.asarray(
+        features[:, schema.role_index(role), :], dtype=np.float64
+    )
+    if schema.has("bid_price", "ask_price"):
+        bid, ask = take("bid_price"), take("ask_price")
+        price = np.where(
+            np.isfinite(bid) & np.isfinite(ask) & (bid > 0) & (ask >= bid),
+            (bid + ask) / 2,
+            np.nan,
+        )
+    else:
+        role = next((r for r in ("mid", "close", "vwap") if schema.has(r)), None)
+        price = take(role) if role else np.full((n, rows), np.nan)
+    finite = np.isfinite(price)
+    last = np.where(
+        finite.any(axis=1), rows - 1 - np.argmax(finite[:, ::-1], axis=1), 0
+    )
+    closes = np.where(finite.any(axis=1), price[np.arange(n), last], np.nan)
+    dollars = np.full(n, np.nan)
+    traded = next((r for r in ("vwap", "close", "mid") if schema.has(r)), None)
+    if schema.has("volume") and traded is not None:
+        dollars = np.nan_to_num(take("volume") * take(traded), nan=0.0).sum(axis=1)
+    return np.column_stack([closes, dollars])
+
+
+def _prior_vwap_at(
+    features: np.ndarray, anchors_row: np.ndarray, schema: FeatureSchema
+) -> np.ndarray:
+    """``(N, A)`` float32: the last traded VWAP strictly before each anchor's row."""
+    n, _, rows = features.shape
+    out = np.full((n, len(anchors_row)), np.nan, dtype=np.float32)
+    vwap_index, count_index = schema.optional_index("vwap"), trade_count_index(schema)
+    if vwap_index is None or not n or not rows:
+        return out
+    vwap = features[:, vwap_index, :]
+    traded = np.isfinite(vwap)
+    if count_index is not None:
+        traded &= features[:, count_index, :] > 0
+    last = np.where(traded, np.arange(rows, dtype=np.int32), np.int32(-1))
+    np.maximum.accumulate(last, axis=1, out=last)
+    for a, row in enumerate(anchors_row.tolist()):
+        if row <= 0:
+            continue
+        before = last[:, min(row, rows) - 1]
+        hit = np.flatnonzero(before >= 0)
+        out[hit, a] = vwap[hit, before[hit]]
+    return out
+
+
+def compute_day_sidecars(
+    features: np.ndarray,
+    first_row: np.ndarray,
+    anchors: np.ndarray,
+    *,
+    open_tod: int,
+    bar_seconds: int,
+    schema: FeatureSchema,
+    exec_delay_seconds: int = DEFAULT_DELAY_SECONDS,
+    exec_depth_seconds: int = DEFAULT_DEPTH_SECONDS,
+) -> DaySidecars:
+    """A day's arrays at its anchors, from its ``(N, C, rows)`` features."""
+    n, c, rows = features.shape
+    anchors = np.asarray(anchors, dtype=np.int64)
+    anchors_row = (anchors - open_tod) // bar_seconds
+    market = np.full((len(anchors), n, c), np.nan, dtype=np.float32)
+    for a, row in enumerate(anchors_row.tolist()):
+        if (anchors[a] - open_tod) % bar_seconds == 0 and 0 <= row < rows:
+            live = first_row <= row
+            market[a, live] = features[live, :, row]
+    columns = _quote_columns(schema)
+    arrivals = None
+    if columns:
+        quotes = features[:, columns]
+        depth_rows = max(1, -(-int(exec_depth_seconds) // bar_seconds))
+        arrivals = np.empty((len(anchors), n, 4))
+        for a, anchor in enumerate(anchors.tolist()):
+            row = _arrival_row(anchor, exec_delay_seconds, open_tod, bar_seconds)
+            arrivals[a] = _arrival_quotes(quotes, first_row, row, depth_rows)
+    return DaySidecars(
+        anchors_market=market,
+        anchors_exec=arrivals,
+        day_summary=_closes_and_dollars(features, schema),
+        prior_vwap=_prior_vwap_at(features, anchors_row, schema),
+        exec_delay_seconds=int(exec_delay_seconds),
+        exec_depth_seconds=int(exec_depth_seconds),
+    )
 
 
 # ── the record ───────────────────────────────────────────────────────────────
 
 
-class DayRecord:
-    """One trading day, opened as memmaps; nothing is read until sliced."""
+class RecentCache:
+    """The ``maxsize`` most recently used values; older ones are dropped."""
 
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
-        meta = json.loads((self.path / "meta.json").read_text())
-        if meta.get("version") != FORMAT_VERSION:
-            raise ValueError(
-                f"{self.path}: daystore version {meta.get('version')} != {FORMAT_VERSION}"
-            )
-        self.meta = meta
-        self.date: str = meta["date"]
-        self.tickers = np.asarray(meta["tickers"], dtype=object)
-        self.rows: int = int(meta["rows"])
-        self.open_tod: int = int(meta["open_tod"])
-        self.columns: tuple[str, ...] = tuple(meta["columns"])
-        self.schema: FeatureSchema = FeatureSchema.from_dict(
-            meta.get("schema", meta["columns"])
-        )
-        if self.schema.columns != self.columns:
-            raise ValueError(f"{self.path}: schema columns disagree with columns")
-        # Records written before timelines were stored are Market-1T at 1 Hz,
-        # whose origin is the standard 09:30 open.
-        self.timeline: Timeline = (
-            Timeline.from_dict(meta["timeline"])
-            if "timeline" in meta
-            else as_timeline(None)
-        )
-        self.bar_seconds: int = self.timeline.bar_seconds
-        self.origin: int = (
-            int(meta["origin"]) if "origin" in meta else standard_open_est(self.date)
-        )
-        self.anchors = np.asarray(meta["anchors"], dtype=np.int64)
-        self.types: tuple[str, ...] = tuple(meta["types"])
-        self.horizons = np.asarray(meta["horizons"], dtype=np.int64)
-        self.first_row = np.load(self.path / "first_row.npy", allow_pickle=False)
-        self._ticker_index = {t: i for i, t in enumerate(self.tickers)}
-        self._anchor_index = {int(a): i for i, a in enumerate(self.anchors)}
-        self._type_index = {t: i for i, t in enumerate(self.types)}
-        self._h_index = {int(h): i for i, h in enumerate(self.horizons)}
-        self._features = None
-        self._targets: dict[str, np.ndarray] = {}
-        self._objectives: dict[str, dict[str, np.ndarray]] = {}
-        self._default_objective: Objective | None = None
+    def __init__(self, maxsize: int) -> None:
+        self.maxsize = maxsize
+        self._items: OrderedDict = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def get(self, key):
+        value = self._items.get(key)
+        if value is not None:
+            self._items.move_to_end(key)
+        return value
+
+    def put(self, key, value) -> None:
+        self._items[key] = value
+        self._items.move_to_end(key)
+        while len(self._items) > self.maxsize:
+            self._items.popitem(last=False)
+
+
+@dataclass(frozen=True)
+class CellRead:
+    """A window of K stocks and the last VWAP each traded at before it.
+
+    ``block`` ``(K, lead + length, C)`` may begin ``lead`` rows early: the
+    rows the prior VWAP was read from, kept so that a device copy moves one
+    contiguous block.
+    """
+
+    block: torch.Tensor
+    lead: int
+    prior_vwap: np.ndarray  # (K,) float64, NaN where none has traded
+    stats: ReadStats
+
+    @property
+    def window(self) -> torch.Tensor:
+        """``(K, length, C)``, a view of ``block``."""
+        return self.block[:, self.lead :]
+
+
+class DayReader:
+    """One trading day of a store; nothing is read until asked for.
+
+    :class:`DayRecord` opens a day of its own directory, and
+    :meth:`Market1TStore.day <stable_finance.dataset.datasets.market1t.store.Market1TStore.day>`
+    one of a multi-day store. A subclass sets the attributes below and
+    ``_read``.
+    """
+
+    path: Path  # holds the day's arrays at the anchors, targets and objectives
+    meta: dict
+    date: str
+    rows: int
+    open_tod: int
+    origin: int
+    schema: FeatureSchema
+    timeline: Timeline
+    bar_seconds: int
+    anchors: np.ndarray  # (A,) int64, seconds past the origin
+    types: tuple[str, ...]
+    horizons: np.ndarray
+    first_row: np.ndarray  # (N,)
+    tickers: np.ndarray  # (N,) object
+    chunk_len: int = DEFAULT_CHUNK_LEN
+
+    def __init__(self, objectives: RecentCache | None = None) -> None:
+        self._arrays = RecentCache(12)
+        self._objectives = RecentCache(8) if objectives is None else objectives
+
+    def _read(
+        self, idx: np.ndarray, starts: np.ndarray, length: int, **options
+    ) -> tuple[torch.Tensor, ReadStats]:
+        raise NotImplementedError
+
+    def _array(self, path: Path, *, mmap: bool = True) -> np.ndarray | None:
+        """A stored array, kept open while recently used; None when there is none.
+
+        A memmap holds a file descriptor, so a day keeps a few and no more.
+        """
+        array = self._arrays.get(path)
+        if array is None and path.is_file():
+            array = np.load(path, mmap_mode="r" if mmap else None, allow_pickle=False)
+            self._arrays.put(path, array)
+        return array
+
+    def close(self) -> None:
+        """Drop the stored arrays held open; a later read reopens them."""
+        self._arrays.clear()
 
     # -- lazily opened arrays --------------------------------------------------
 
     @property
     def n_tickers(self) -> int:
-        return len(self.tickers)
+        return len(self.first_row)
+
+    @cached_property
+    def anchors_row(self) -> np.ndarray:
+        return (self.anchors - self.open_tod) // self.bar_seconds
+
+    @cached_property
+    def _ticker_index(self) -> dict[str, int]:
+        return {t: i for i, t in enumerate(self.tickers)}
+
+    @cached_property
+    def _anchor_index(self) -> dict[int, int]:
+        return {int(a): i for i, a in enumerate(self.anchors)}
 
     @property
     def features(self) -> np.ndarray:
-        if self._features is None:
-            raw = self.path / FEATURES
-            if not raw.is_file():
-                raise FileNotFoundError(
-                    f"{raw} missing: the record holds only {FEATURES_ZST}; run "
-                    "decompress_day (staging) before reading it"
-                )
-            self._features = np.load(raw, mmap_mode="r", allow_pickle=False)
-            expected = (self.n_tickers, len(self.columns), self.rows)
-            if self._features.shape != expected:
-                raise ValueError(f"{raw}: shape {self._features.shape} != {expected}")
-        return self._features
+        """``(N, C, rows)`` float32: the whole day."""
+        return self.window(np.arange(self.n_tickers), 0, self.rows)
+
+    @property
+    def anchors_market(self) -> np.ndarray | None:
+        return self._array(self.path / ANCHORS_MARKET)
+
+    @property
+    def anchors_exec(self) -> np.ndarray | None:
+        return self._array(self.path / ANCHORS_EXEC)
+
+    @property
+    def day_summary(self) -> np.ndarray | None:
+        return self._array(self.path / DAY_SUMMARY, mmap=False)
+
+    @property
+    def prior_vwap_at_anchors(self) -> np.ndarray | None:
+        return self._array(self.path / PRIOR_VWAP, mmap=False)
 
     def targets_array(self, transform: str = "raw") -> np.ndarray:
-        if transform not in self._targets:
-            name = f"targets_{transform}.npy"
-            self._targets[transform] = np.load(
-                self.path / name, mmap_mode="r", allow_pickle=False
-            )
-        return self._targets[transform]
+        array = self._array(self.path / f"targets_{transform}.npy")
+        if array is None:
+            raise FileNotFoundError(f"{self.path} has no targets_{transform}.npy")
+        return array
 
     @property
     def count(self) -> np.ndarray:
-        return np.load(self.path / "count.npy", allow_pickle=False)
+        return self._array(self.path / "count.npy", mmap=False)
 
     # -- reads -------------------------------------------------------------------
 
@@ -298,16 +519,140 @@ class DayRecord:
         """Tickers whose grid begins at or before ``start_row``."""
         return self.first_row <= int(start_row)
 
-    def window(self, idx, start_row: int, length: int) -> np.ndarray:
-        """``(K, C, length)`` float32 copy of ``length`` rows for ``idx`` tickers."""
-        start_row = int(start_row)
-        if start_row < 0 or start_row + int(length) > self.rows:
+    def read(
+        self,
+        idx,
+        start_row,
+        length: int,
+        *,
+        channels=None,
+        out: torch.Tensor | None = None,
+        pin: bool = False,
+        share: bool = False,
+    ) -> tuple[torch.Tensor, ReadStats]:
+        """``(K, length, C)`` float32 rows of ``idx`` tickers, and what the read cost.
+
+        ``start_row`` is the window's first row, or ``(K,)`` of them. ``out`` receives the rows in place; ``pin`` and ``share`` say where a
+        pack read allocates them otherwise (page-locked, or shared memory
+        inside a loader worker).
+        """
+        starts, length = np.asarray(start_row, dtype=np.int64), int(length)
+        if starts.size and (starts.min() < 0 or starts.max() + length > self.rows):
             raise ValueError(
-                f"window [{start_row}, {start_row + length}) outside the "
+                f"window [{starts.min()}, {starts.max() + length}) outside the "
                 f"{self.rows}-row session of {self.date}"
             )
-        idx = np.asarray(idx, dtype=np.int64)
-        return np.asarray(self.features[idx, :, start_row : start_row + int(length)])
+        return self._read(
+            np.asarray(idx, dtype=np.int64),
+            starts,
+            length,
+            channels=channels,
+            out=out,
+            pin=pin,
+            share=share,
+        )
+
+    def window(self, idx, start_row, length: int, *, channels=None) -> np.ndarray:
+        """``(K, C, length)`` float32 copy of ``length`` rows for ``idx`` tickers."""
+        block, _ = self.read(idx, start_row, length, channels=channels)
+        return np.ascontiguousarray(block.numpy().transpose(0, 2, 1))
+
+    def _prior_from(self, idx: np.ndarray, start_row: int) -> tuple[np.ndarray, int]:
+        """``(base, row)``: the prior VWAP at ``row``, with ``[row, start_row)`` still to scan.
+
+        ``row`` is the last anchor's at or before ``start_row``, or 0 when no
+        anchor precedes it.
+        """
+        base = np.full(len(idx), np.nan)
+        if self.schema.optional_index("vwap") is None or not len(idx):
+            return base, start_row
+        stored = self.prior_vwap_at_anchors
+        if stored is not None and len(self.anchors_row):
+            a = int(np.searchsorted(self.anchors_row, start_row, side="right")) - 1
+            if a >= 0 and self.anchors_row[a] > 0:
+                return stored[idx, a].astype(np.float64), int(self.anchors_row[a])
+        return base, 0
+
+    def _scan_vwap(
+        self, idx: np.ndarray, first: int, stop: int, fill: np.ndarray
+    ) -> np.ndarray:
+        """The last VWAP traded at in rows ``[first, stop)``, else ``fill``."""
+        count = trade_count_index(self.schema)
+        channels = [self.schema.optional_index("vwap")]
+        if count is not None:
+            channels.append(count)
+        rows = self.window(idx, first, stop - first, channels=channels)
+        return last_traded_vwap(rows[:, 0], None if count is None else rows[:, 1], fill)
+
+    def prior_vwap(self, idx, start_row: int, *, lookback: int = 3600) -> np.ndarray:
+        """``(K,)`` float64: the last VWAP each stock traded at before ``start_row``.
+
+        Scans the rows since the last anchor at or before it. A record that
+        does not store the answer at its anchors is scanned ``lookback`` rows
+        back, then from the open for the stocks that did not trade in them.
+        """
+        idx, start_row = np.asarray(idx, dtype=np.int64), int(start_row)
+        prior, row = self._prior_from(idx, start_row)
+        if row >= start_row:
+            return prior
+        near = max(row, start_row - lookback)
+        if near == row:
+            return self._scan_vwap(idx, row, start_row, prior)
+        out = self._scan_vwap(idx, near, start_row, np.full(len(idx), np.nan))
+        missing = np.flatnonzero(np.isnan(out))
+        if len(missing):
+            out[missing] = self._scan_vwap(idx[missing], row, near, prior[missing])
+        return out
+
+    def read_with_prior(
+        self,
+        idx,
+        start_row: int,
+        length: int,
+        *,
+        out: torch.Tensor | None = None,
+        pin: bool = False,
+        share: bool = False,
+    ) -> CellRead:
+        """A window and its prior VWAP, reading each chunk they share once.
+
+        A window rarely starts on an anchor, and the rows between the anchor
+        before it and its start usually lie in the window's own first chunk,
+        so one read spans both. ``out`` ``(K, length, C)`` receives the window
+        alone.
+        """
+        idx, start_row, length = (
+            np.asarray(idx, dtype=np.int64),
+            int(start_row),
+            int(length),
+        )
+        prior, row = self._prior_from(idx, start_row)
+        lead = start_row - row
+        if not 0 < lead <= self.chunk_len:
+            block, stats = self.read(
+                idx, start_row, length, out=out, pin=pin, share=share
+            )
+            if lead > 0:
+                prior = self.prior_vwap(idx, start_row)
+            return CellRead(block, 0, prior, stats)
+        block, stats = self.read(
+            idx,
+            row,
+            lead + length,
+            pin=pin and out is None,
+            share=share and out is None,
+        )
+        count = trade_count_index(self.schema)
+        before = block[:, :lead].numpy()
+        prior = last_traded_vwap(
+            before[:, :, self.schema.optional_index("vwap")],
+            None if count is None else before[:, :, count],
+            prior,
+        )
+        if out is None:
+            return CellRead(block, lead, prior, stats)
+        out.copy_(block[:, lead:])
+        return CellRead(out, 0, prior, stats)
 
     def targets(
         self,
@@ -328,22 +673,17 @@ class DayRecord:
         labels (see :meth:`objective_arrays`); the default is the stored one.
         """
         idx = np.asarray(idx, dtype=np.int64)
-        if objective is None:
-            type_index, h_index = self._type_index, self._h_index
-            array = lambda name: self.targets_array(name)  # noqa: E731
-        else:
-            resolved = objective.resolve(self.schema)
-            arrays = self.objective_arrays(resolved)
-            type_index = {t: i for i, t in enumerate(resolved.types)}
-            h_index = {int(h): i for i, h in enumerate(resolved.horizons)}
-            array = arrays.__getitem__
+        resolved = (objective or self.default_objective).resolve(self.schema)
+        type_index = {t: i for i, t in enumerate(resolved.types)}
+        h_index = {int(h): i for i, h in enumerate(resolved.horizons)}
         ti = [type_index.get(str(t), -1) for t in types]
         hi = [h_index.get(int(h), -1) for h in horizons]
         ai = self._anchor_index.get(int(anchor_tod))
         out = np.full((len(idx), len(ti) * len(hi)), np.nan, dtype=np.float32)
         if ai is None or min(ti) < 0 or min(hi) < 0:
             return out
-        block = np.asarray(array(transform)[ai, idx])  # (K, T, H)
+        array = self.objective_arrays(resolved)[transform]
+        block = np.asarray(array[ai, idx])  # (K, T, H)
         out[:] = block[:, ti][:, :, hi].reshape(len(idx), -1)
         return out
 
@@ -373,21 +713,19 @@ class DayRecord:
 
     # -- objectives --------------------------------------------------------------
 
-    @property
+    @cached_property
     def default_objective(self) -> Objective:
         """The objective the stored ``targets_*`` arrays hold."""
-        if self._default_objective is None:
-            # A record written before objectives were stored holds Market-1T's
-            # standard labels: its types and horizons, one-minute windows.
-            stored = (
-                Objective.from_dict(self.meta["objective"])
-                if "objective" in self.meta
-                else Objective(
-                    types=self.types, horizons=tuple(int(h) for h in self.horizons)
-                )
+        # A record written before objectives were stored holds Market-1T's
+        # standard labels: its types and horizons, one-minute windows.
+        stored = (
+            Objective.from_dict(self.meta["objective"])
+            if "objective" in self.meta
+            else Objective(
+                types=self.types, horizons=tuple(int(h) for h in self.horizons)
             )
-            self._default_objective = stored.resolve(self.schema)
-        return self._default_objective
+        )
+        return stored.resolve(self.schema)
 
     def objective_dir(self, objective: Objective, cache_root=None) -> Path:
         """Where ``objective``'s labels for this day are cached."""
@@ -407,36 +745,31 @@ class DayRecord:
         The stored arrays when ``objective`` is the record's own. Otherwise
         from the objective's cache directory when it exists, else computed
         from the stored features -- every name, every anchor -- and kept in
-        memory; ``persist`` also writes them under the objective's key (in
-        ``cache_root`` when the store itself is read-only).
+        memory while recently used; ``persist`` also writes them under the
+        objective's key (in ``cache_root`` when the store itself is read-only).
         """
         resolved = (objective or self.default_objective).resolve(self.schema)
         if resolved.key == self.default_objective.key:
-            names = ("raw", *TRANSFORMS)
-            out = {name: self.targets_array(name) for name in names}
-            out["count"] = self.count
-            return out
-        if resolved.key in self._objectives:
-            if persist:
-                self._write_objective(
-                    resolved, self._objectives[resolved.key], cache_root
-                )
-            return self._objectives[resolved.key]
+            return self._stored_targets(self.path)
         directory = self.objective_dir(resolved, cache_root)
         if (directory / "objective.json").is_file():
-            out = {
-                name: np.load(
-                    directory / f"targets_{name}.npy", mmap_mode="r", allow_pickle=False
-                )
-                for name in ("raw", *TRANSFORMS)
-            }
-            out["count"] = np.load(directory / "count.npy", allow_pickle=False)
-        else:
+            return self._stored_targets(directory)
+        key = (self.path, resolved.key)
+        out = self._objectives.get(key)
+        if out is None:
             raw = self._objective_raw(resolved)
             out = {"raw": raw, **resolved.transform(raw)}
-            if persist:
-                self._write_objective(resolved, out, cache_root)
-        self._objectives[resolved.key] = out
+            self._objectives.put(key, out)
+        if persist:
+            write_objective(directory, resolved, out)
+        return out
+
+    def _stored_targets(self, directory: Path) -> dict[str, np.ndarray]:
+        out = {
+            name: self._array(directory / f"targets_{name}.npy")
+            for name in ("raw", *TRANSFORMS)
+        }
+        out["count"] = self._array(directory / "count.npy", mmap=False)
         return out
 
     def cross_section(
@@ -452,7 +785,6 @@ class DayRecord:
         return resolved.transform(raw, mask)
 
     def _objective_raw(self, objective: Objective) -> np.ndarray:
-        anchors_row = (self.anchors - self.open_tod) // self.bar_seconds
         out = np.full(
             (
                 len(self.anchors),
@@ -463,42 +795,19 @@ class DayRecord:
             np.nan,
             dtype=np.float32,
         )
-        for i in range(self.n_tickers):
-            first = int(self.first_row[i])
-            if self.rows - first < MIN_ROWS:
+        for i, session in enumerate(self._sessions()):
+            if len(session) < MIN_ROWS:
                 continue
-            trimmed = np.asarray(self.features[i, :, first:], dtype=np.float64).T
-            rel = anchors_row - first
-            keep = (rel >= 0) & (rel < len(trimmed))
+            rel = self.anchors_row - int(self.first_row[i])
+            keep = (rel >= 0) & (rel < len(session))
             if keep.any():
                 out[keep, i] = objective.raw(
-                    trimmed, rel[keep], schema=self.schema, timeline=self.timeline
+                    session.astype(np.float64),
+                    rel[keep],
+                    schema=self.schema,
+                    timeline=self.timeline,
                 )
         return out
-
-    def _write_objective(self, objective: Objective, arrays: dict, cache_root) -> Path:
-        directory = self.objective_dir(objective, cache_root)
-        if (directory / "objective.json").is_file():
-            return directory
-        partial = directory.with_name(directory.name + ".partial")
-        if partial.exists():
-            shutil.rmtree(partial)
-        partial.mkdir(parents=True)
-        for name in ("raw", *TRANSFORMS):
-            np.save(
-                partial / f"targets_{name}.npy",
-                np.asarray(arrays[name], dtype=np.float32),
-            )
-        np.save(partial / "count.npy", np.asarray(arrays["count"], dtype=np.int32))
-        (partial / "objective.json").write_text(
-            json.dumps(
-                {**objective.to_dict(), "key": objective.key, "names": objective.names}
-            )
-        )
-        if directory.exists():
-            shutil.rmtree(directory)
-        os.replace(partial, directory)
-        return directory
 
     def check_chronology(self) -> None:
         """Raise unless this day agrees with its own timeline (:func:`check_chronology`)."""
@@ -508,43 +817,237 @@ class DayRecord:
         """``(len(roles), N)`` float64: each role's value at an anchor's row.
 
         ``roles`` defaults to every role the schema maps. NaN for a ticker
-        whose grid has not begun, and for an anchor outside the session.
+        whose grid has not begun, and for an anchor outside the session. An
+        anchor of the stored grid reads no features.
         """
         roles = tuple(self.schema.role_map) if roles is None else tuple(roles)
         columns = [self.schema.role_index(role) for role in roles]
         out = np.full((len(roles), self.n_tickers), np.nan)
+        if not columns or not self.n_tickers:
+            return out
+        a, stored = self._anchor_index.get(int(anchor_tod)), self.anchors_market
+        if a is not None and stored is not None:
+            out[:] = stored[a][:, columns].T
+            return out
         row = self.anchor_row(anchor_tod)
         if (
             int(anchor_tod) - self.open_tod
         ) % self.bar_seconds or not 0 <= row < self.rows:
             return out
-        live = self.first_row <= row
-        if live.any() and columns:
-            block = np.asarray(
-                self.features[:, columns, row], dtype=np.float64
-            )  # (N, R)
-            out[:, live] = block[live].T
+        live = np.flatnonzero(self.first_row <= row)
+        if len(live):
+            out[:, live] = self.window(live, row, 1, channels=columns)[:, :, 0].T
         return out
 
     def record(self, i: int) -> dict:
-        """The ticker-day as a dense-mosaic record (ticker/date/grid_start/features).
+        """The ticker-day as a dense record (ticker/date/grid_start/features).
 
-        The one record format: anything that consumes MDS dense records --
-        the panel builder, the target-table builder, ``SessionPreprocessor``
-        -- reads this dict unchanged.
+        The one record format: the panel builder, the target-table builder
+        and ``SessionPreprocessor`` all read this dict.
         """
         i = int(i)
         first = int(self.first_row[i])
+        block, _ = self.read([i], first, self.rows - first)
+        return self._record(i, block[0].numpy())
+
+    def _record(self, i: int, features: np.ndarray) -> dict:
+        opened = self.open_tod + int(self.first_row[i]) * self.bar_seconds
         return {
             "ticker": str(self.tickers[i]),
             "date": self.date,
-            "grid_start": self.origin + self.open_tod + first * self.bar_seconds,
-            "features": np.ascontiguousarray(np.asarray(self.features[i, :, first:]).T),
+            "grid_start": self.origin + opened,
+            "features": features,
         }
 
-    def iter_records(self):
-        for i in range(self.n_tickers):
-            yield self.record(i)
+    def closes_and_dollars(self) -> np.ndarray:
+        """``(N, 2)`` float64: each name's last price of the day, and its dollar volume."""
+        if self.day_summary is not None:
+            return self.day_summary
+        return np.concatenate(
+            [
+                _closes_and_dollars(self.window(idx, 0, self.rows), self.schema)
+                for idx in self._batches()
+            ]
+        )
+
+    def _batches(self) -> Iterator[np.ndarray]:
+        for lo in range(0, self.n_tickers, _READ_BATCH):
+            yield np.arange(lo, min(lo + _READ_BATCH, self.n_tickers))
+
+    def _sessions(self) -> Iterator[np.ndarray]:
+        """Each ticker's ``(rows - first_row, C)`` session, decoded in batches."""
+        for idx in self._batches():
+            block, _ = self.read(idx, 0, self.rows)
+            for i, session in zip(idx.tolist(), block.numpy()):
+                yield session[int(self.first_row[i]) :]
+
+    def iter_records(self) -> Iterator[dict]:
+        for i, session in enumerate(self._sessions()):
+            yield self._record(i, session)
+
+
+class DayRecord(DayReader):
+    """Read-only reader for a legacy version-1 trading-day directory (``.npy`` / ``.npy.zst``).
+
+    Pickles by path: a worker reopens the day rather than receiving the arrays
+    read from it. New stores are written as :class:`~stable_finance.dataset.datasets.market1t.store.Market1TStore`.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        objectives: RecentCache | None = None,
+    ):
+        super().__init__(objectives)
+        self.path = Path(path)
+        meta = json.loads((self.path / "meta.json").read_text())
+        if meta.get("version") != 1:
+            raise ValueError(
+                f"{self.path}: daystore version {meta.get('version')} is not 1"
+            )
+        self.meta = meta
+        self.date = meta["date"]
+        self.tickers = np.asarray(meta["tickers"], dtype=object)
+        self.rows = int(meta["rows"])
+        self.open_tod = int(meta["open_tod"])
+        self.columns: tuple[str, ...] = tuple(meta["columns"])
+        self.schema = FeatureSchema.from_dict(meta.get("schema", meta["columns"]))
+        if self.schema.columns != self.columns:
+            raise ValueError(f"{self.path}: schema columns disagree with columns")
+        # Records written before timelines were stored are Market-1T at 1 Hz,
+        # whose origin is the standard 09:30 open.
+        self.timeline = (
+            Timeline.from_dict(meta["timeline"])
+            if "timeline" in meta
+            else as_timeline(None)
+        )
+        self.bar_seconds = self.timeline.bar_seconds
+        self.origin = (
+            int(meta["origin"]) if "origin" in meta else standard_open_est(self.date)
+        )
+        self.anchors = np.asarray(meta["anchors"], dtype=np.int64)
+        self.types = tuple(meta["types"])
+        self.horizons = np.asarray(meta["horizons"], dtype=np.int64)
+        self.first_row = np.load(self.path / "first_row.npy", allow_pickle=False)
+        self.chunk_len = int(meta.get("chunk_len") or DEFAULT_CHUNK_LEN)
+        self._features: np.ndarray | None = None
+
+    def __getstate__(self) -> dict:
+        return {"path": self.path}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__init__(**state)
+
+    @property
+    def features(self) -> np.ndarray:
+        """``(N, C, rows)`` float32 memmap of the whole day."""
+        if self._features is None:
+            raw = self.path / FEATURES
+            if not raw.is_file():
+                raise FileNotFoundError(
+                    f"{raw} missing: the record holds only {FEATURES_ZST}; run "
+                    "decompress_day (staging) before reading it"
+                )
+            features = np.load(raw, mmap_mode="r", allow_pickle=False)
+            expected = (self.n_tickers, len(self.columns), self.rows)
+            if features.shape != expected:
+                raise ValueError(f"{raw}: shape {features.shape} != {expected}")
+            self._features = features
+        return self._features
+
+    def close(self) -> None:
+        super().close()
+        self._features = None
+
+    def _read(self, idx, starts, length, *, channels=None, out=None, **where):
+        import torch
+
+        # One indexing step: selecting the tickers first would copy their whole day.
+        if channels is None:
+            channels = np.arange(len(self.columns))
+        channels = np.asarray(channels, dtype=np.int64)[None, :]
+        if starts.ndim:
+            rows = starts[:, None] + np.arange(length)
+            block = self.features[
+                idx[:, None, None], channels[:, None, :], rows[:, :, None]
+            ]
+        else:
+            rows = slice(int(starts), int(starts) + length)
+            block = self.features[idx[:, None], channels, rows].transpose(0, 2, 1)
+        block = torch.from_numpy(np.ascontiguousarray(block))
+        stats = ReadStats(block.nbytes, 1, block.nbytes)
+        return (block if out is None else out.copy_(block)), stats
+
+
+def write_objective(directory: Path, objective: Objective, arrays: dict) -> None:
+    """Cache one day's labels for ``objective`` at ``directory``, unless already there."""
+    if (directory / "objective.json").is_file():
+        return
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    stage = (
+        directory.parent
+        / f".{directory.name}.stage.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    )
+    stage.mkdir(parents=True)
+    try:
+        _save_targets(stage, arrays)
+        (stage / "objective.json").write_text(
+            json.dumps(
+                {**objective.to_dict(), "key": objective.key, "names": objective.names}
+            )
+        )
+        try:
+            atomic_publish_dir(stage, directory, overwrite=False)
+        except FileExistsError:
+            pass
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _save_targets(directory: Path, arrays: dict) -> None:
+    for name in ("raw", *TRANSFORMS):
+        np.save(
+            directory / f"targets_{name}.npy",
+            np.asarray(arrays[name], dtype=np.float32),
+        )
+    np.save(directory / "count.npy", np.asarray(arrays["count"], dtype=np.int32))
+
+
+def _span_readers(root: str | Path, date_start: str, date_end: str) -> list[DayReader]:
+    """Open every day in ``[date_start, date_end]`` from a store or v1 daystore."""
+    from stable_finance.dataset.datasets.market1t.store import (
+        Market1TStore,
+        is_store,
+        open_month,
+    )
+
+    start, end = str(date_start)[:10], str(date_end)[:10]
+    path = Path(root)
+    if not is_hub(root) and is_store(path):
+        days = [d for d in Market1TStore.open(path).days() if start <= d.date <= end]
+        if not days:
+            raise ValueError(f"No days under {path} in [{date_start}, {date_end}]")
+        return days
+    resolved = resolve_root(root, start, end)
+    out: list[DayReader] = []
+    month, last = Month.parse(start[:7]), Month.parse(end[:7])
+    while month <= last:
+        mdir = month_dir(resolved, month)
+        if is_store(mdir):
+            out.extend(d for d in open_month(mdir) if start <= d.date <= end)
+        elif mdir.is_dir():
+            out.extend(
+                DayRecord(p)
+                for p in discover_days(resolved, f"{month}-01", f"{month}-31")
+                if start <= p.name <= end
+            )
+        month = month.offset(1)
+    if not out:
+        raise ValueError(
+            f"No daystore days under {resolved} in [{date_start}, {date_end}]"
+        )
+    return out
 
 
 def materialize_objective(
@@ -558,13 +1061,12 @@ def materialize_objective(
 ) -> int:
     """Compute and cache ``objective``'s labels for every day of a span.
 
-    The cache sits in each day record (or under ``cache_root``) keyed by the
+    The cache sits in each day directory (or under ``cache_root``) keyed by the
     objective, so a loader asking for it later reads arrays instead of
     recomputing. Days already cached are skipped. Returns the days written.
     """
     written = 0
-    for path in discover_days(root, date_start, date_end):
-        record = DayRecord(path)
+    for record in _span_readers(root, date_start, date_end):
         resolved = objective.resolve(record.schema)
         if resolved.key == record.default_objective.key:
             continue
@@ -579,12 +1081,9 @@ def materialize_objective(
 
 
 def iter_span_records(root: str | Path, date_start: str, date_end: str):
-    """Dense-mosaic-shaped records for every ticker-day of a span, by date."""
-    for path in discover_days(root, date_start, date_end):
-        yield from DayRecord(path).iter_records()
-
-
-# ── cross-sectional transforms ───────────────────────────────────────────────
+    """Dense records for every ticker-day of a span, by date."""
+    for record in _span_readers(root, date_start, date_end):
+        yield from record.iter_records()
 
 
 # ── building a day ───────────────────────────────────────────────────────────
@@ -607,6 +1106,7 @@ class DayArrays:
     origin: int | None = None  # stamp of the row the decision at 0 reads
     timeline: Timeline | None = None  # the clock the rows are stamped on
     objective: Objective | None = None  # the definition of the stored labels
+    sidecars: DaySidecars | None = None  # the arrays at the anchors, else computed
 
     def __post_init__(self) -> None:
         self.schema = default_schema(self.schema)
@@ -617,6 +1117,33 @@ class DayArrays:
             self.objective = Objective(
                 types=self.types, horizons=self.horizons
             ).resolve(self.schema)
+        if self.sidecars is None:
+            self.sidecars = compute_day_sidecars(
+                self.features,
+                self.first_row,
+                self.anchors,
+                open_tod=self.open_tod,
+                bar_seconds=self.bar_seconds,
+                schema=self.schema,
+            )
+
+    def validate(self) -> None:
+        """Raise ``ValueError`` unless the arrays describe one cross-section."""
+        n = len(self.tickers)
+        if len(set(self.tickers)) != n:
+            raise ValueError(f"{self.date}: duplicate tickers")
+        grid = (len(self.anchors), n, len(self.types), len(self.horizons))
+        shapes = {
+            "features": (self.features, (n, len(self.schema.columns), self.rows)),
+            "first_row": (self.first_row, (n,)),
+            "count": (self.count, (grid[0], *grid[2:])),
+            **{name: (self.targets.get(name), grid) for name in ("raw", *TRANSFORMS)},
+        }
+        for name, (array, shape) in shapes.items():
+            if np.shape(array) != shape:
+                raise ValueError(
+                    f"{self.date}: {name} has shape {np.shape(array)}, not {shape}"
+                )
 
     @property
     def bar_seconds(self) -> int:
@@ -642,7 +1169,7 @@ def day_targets(
     A ticker shorter than MIN_ROWS is left NaN, as ``build_targets`` skips it.
     """
     N, rows, _ = features.shape
-    hs = list(int(h) for h in horizons)
+    hs = [int(h) for h in horizons]
     types = tuple(types)
     out = np.full((len(anchors_row), N, len(types), len(hs)), np.nan, dtype=np.float32)
     for i in range(N):
@@ -676,7 +1203,7 @@ def build_day(
     schema: FeatureSchema | None = None,
     objective: Objective | None = None,
 ) -> DayArrays:
-    """Assemble one day's arrays from its dense-mosaic records.
+    """Assemble one day's arrays from its dense records.
 
     ``schedule`` is the day's timeline, or a Market-1T holiday schedule (None
     is Market-1T without one). The stored labels are ``objective``'s, which
@@ -760,15 +1287,8 @@ def build_day(
     )
 
 
-def compress_file(src: Path, dst: Path, level: int = 3) -> None:
-    import zstandard
-
-    with open(src, "rb") as fin, open(dst, "wb") as fout:
-        zstandard.ZstdCompressor(level=level).copy_stream(fin, fout)
-
-
 def decompress_day(day: str | Path, *, remove_zst: bool = True) -> Path:
-    """Materialize ``features.npy`` from its zstd copy (idempotent, atomic)."""
+    """Unpack a version 1 record's ``features.npy`` from its zstd copy (idempotent, atomic)."""
     import zstandard
 
     day = Path(day)
@@ -780,139 +1300,76 @@ def decompress_day(day: str | Path, *, remove_zst: bool = True) -> Path:
         return raw
     if not zst.is_file():
         raise FileNotFoundError(f"{day}: neither {FEATURES} nor {FEATURES_ZST}")
-    partial = day / (FEATURES + ".part")
-    with open(zst, "rb") as fin, open(partial, "wb") as fout:
-        zstandard.ZstdDecompressor().copy_stream(fin, fout)
-    if partial.stat().st_size != int(meta["features_bytes"]):
-        partial.unlink()
-        raise ValueError(f"{day}: decompressed {FEATURES} has the wrong size")
-    os.replace(partial, raw)
+    partial = day / f"{FEATURES}.{os.getpid()}.part"
+    try:
+        with open(zst, "rb") as fin, open(partial, "wb") as fout:
+            zstandard.ZstdDecompressor().copy_stream(fin, fout)
+        if partial.stat().st_size != int(meta["features_bytes"]):
+            raise ValueError(f"{day}: decompressed {FEATURES} has the wrong size")
+        os.replace(partial, raw)
+    finally:
+        partial.unlink(missing_ok=True)
     if remove_zst:
         zst.unlink(missing_ok=True)
     return raw
 
 
-def write_day(
-    out_dir: Path, arrays: DayArrays, *, compress: bool = True, keep_raw: bool = True
-) -> dict:
-    """Write one record atomically; returns its index entry."""
-    out_dir = Path(out_dir)
-    if not compress and not keep_raw:
-        raise ValueError("a record needs the raw or the compressed features")
-    partial = out_dir.with_name(out_dir.name + ".partial")
-    if partial.exists():
-        shutil.rmtree(partial)
-    partial.mkdir(parents=True)
-    np.save(partial / FEATURES, arrays.features)
-    features_bytes = (partial / FEATURES).stat().st_size
-    if compress:
-        compress_file(partial / FEATURES, partial / FEATURES_ZST)
-    if not keep_raw:
-        (partial / FEATURES).unlink()
-    np.save(partial / "first_row.npy", arrays.first_row.astype(np.int32))
-    for name, value in arrays.targets.items():
-        np.save(partial / f"targets_{name}.npy", value.astype(np.float32))
-    np.save(partial / "count.npy", arrays.count.astype(np.int32))
-    meta = {
-        "version": FORMAT_VERSION,
-        "date": arrays.date,
-        "tickers": list(arrays.tickers),
-        "rows": int(arrays.rows),
-        "open_tod": int(arrays.open_tod),
+def pack_writer(
+    root: Path,
+    schema: FeatureSchema,
+    *,
+    compression: str | None = DEFAULT_COMPRESSION,
+    level: int | None = None,
+    chunk_len: int = DEFAULT_CHUNK_LEN,
+) -> SeriesPackWriter:
+    """A writer of ``(rows, C)`` float32 sessions at ``root/pack``."""
+    return SeriesPackWriter(
+        root / PACK_DIR,
+        dtype=np.float32,
+        trailing=(len(schema.columns),),
+        compression=compression,
+        level=level,
+        chunk_len=int(chunk_len),
+    )
+
+
+def add_day(writer: SeriesPackWriter, arrays: DayArrays) -> None:
+    """Append one day's sessions as a shard, one transposed copy at a time."""
+    writer.add_shard(
+        (np.ascontiguousarray(f.T, dtype=np.float32) for f in arrays.features),
+        name=f"{arrays.date}.bin",
+    )
+
+
+def save_day_arrays(directory: Path, arrays: DayArrays) -> None:
+    """Write a day's targets and its arrays at the anchors."""
+    sidecars = arrays.sidecars
+    np.save(directory / ANCHORS_MARKET, sidecars.anchors_market.astype(np.float32))
+    if sidecars.anchors_exec is not None:
+        np.save(directory / ANCHORS_EXEC, sidecars.anchors_exec.astype(np.float64))
+    np.save(directory / DAY_SUMMARY, sidecars.day_summary.astype(np.float64))
+    np.save(directory / PRIOR_VWAP, sidecars.prior_vwap.astype(np.float32))
+    _save_targets(directory, {**arrays.targets, "count": arrays.count})
+
+
+def grid_metadata(arrays: DayArrays) -> dict:
+    """What every day of one store shares: its columns, clock, anchors and labels."""
+    return {
         "columns": list(arrays.schema.columns),
         "schema": arrays.schema.to_dict(),
-        "origin": int(arrays.origin),
         "timeline": arrays.timeline.to_dict(),
         "objective": {**arrays.objective.to_dict(), "key": arrays.objective.key},
-        "layout": "ticker,channel,row",
         "dtype": "float32",
-        "features_bytes": int(features_bytes),
         "anchors": [int(a) for a in arrays.anchors],
         "types": list(arrays.types),
         "horizons": [int(h) for h in arrays.horizons],
         "target_transforms": ["raw", *TRANSFORMS],
-    }
-    (partial / "meta.json").write_text(json.dumps(meta))
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    os.replace(partial, out_dir)
-    return {
-        "date": arrays.date,
-        "n_tickers": len(arrays.tickers),
-        "rows": int(arrays.rows),
-        "features_bytes": int(features_bytes),
+        "exec_delay_seconds": int(arrays.sidecars.exec_delay_seconds),
+        "exec_depth_seconds": int(arrays.sidecars.exec_depth_seconds),
     }
 
 
-def write_month_index(mdir: Path, entries: list[dict]) -> None:
-    entries = sorted(entries, key=lambda e: e["date"])
-    (mdir / "index.json").write_text(
-        json.dumps(
-            {
-                "version": FORMAT_VERSION,
-                "days": entries,
-                "n_ticker_days": int(sum(e["n_tickers"] for e in entries)),
-                "features_bytes": int(sum(e["features_bytes"] for e in entries)),
-            },
-            indent=1,
-        )
-    )
-
-
-# ── conversion from the dense MDS mosaic ─────────────────────────────────────
-
-
-def _month_records_by_date(month_dir: Path, scratch: Path):
-    """``{date: [record, ...]}`` for a dense MDS month, one date at a time.
-
-    The mosaic is shuffled within the month, so a date's records are spread
-    over every shard. Every shard is opened (expanded into ``scratch`` when it
-    is stored compressed only), the (date -> [(shard, i)]) map is built from
-    the ``ticker_date_map.json`` sidecar when present and by one scan
-    otherwise, and dates are then materialized one by one so the peak is a
-    single day of arrays rather than the month.
-    """
-    from stable_finance.dataset.datasets.market1t.mosaic import (
-        open_shard,
-        shard_list,
-    )
-
-    shards = shard_list(month_dir)
-    readers = [open_shard(month_dir, s, scratch) for s in shards]
-    sidecar = month_dir / "ticker_date_map.json"
-    n_total = sum(s["samples"] for s in shards)
-    dates_flat: list[str] | None = None
-    if sidecar.is_file():
-        try:
-            meta = json.loads(sidecar.read_text())
-            if len(meta.get("dates", [])) == n_total:
-                dates_flat = [str(d) for d in meta["dates"]]
-        except (OSError, ValueError):
-            dates_flat = None
-    by_date: dict[str, list[tuple[int, int]]] = {}
-    pos = 0
-    for si, s in enumerate(shards):
-        for i in range(s["samples"]):
-            d = (
-                dates_flat[pos]
-                if dates_flat is not None
-                else str(readers[si].get_item(i)["date"])
-            )
-            by_date.setdefault(d, []).append((si, i))
-            pos += 1
-    for d in sorted(by_date):
-        recs = []
-        for si, i in by_date[d]:
-            s = readers[si].get_item(i)
-            recs.append(
-                {
-                    "ticker": str(s["ticker"]),
-                    "date": str(s["date"]),
-                    "grid_start": int(s["grid_start"]),
-                    "features": np.asarray(s["features"], dtype=np.float32),
-                }
-            )
-        yield d, recs
+# ── chronology and verification ──────────────────────────────────────────────
 
 
 class ChronologyError(ValueError):
@@ -924,7 +1381,7 @@ def check_chronology(
 ) -> None:
     """Raise :class:`ChronologyError` unless ``day`` agrees with its timeline.
 
-    ``day`` is a :class:`DayRecord` or :class:`DayArrays`. Beyond the clock
+    ``day`` is a :class:`DayReader` or :class:`DayArrays`. Beyond the clock
     checks (:meth:`~stable_finance.dataset.datasets.market1t.spec.Timeline.check_day`),
     each sampled name must have no data before its first row: a value there
     would be information from before the name was observed, placed where a
@@ -943,8 +1400,13 @@ def check_chronology(
     rng = rng or np.random.default_rng(0)
     n = len(first_row)
     for i in rng.choice(n, size=min(n_names, n), replace=False) if n else []:
-        first = int(first_row[i])
-        if first and np.isfinite(np.asarray(day.features[int(i), :, :first])).any():
+        first = int(np.clip(first_row[i], 0, day.rows))
+        early = (
+            day.window([i], 0, first)
+            if isinstance(day, DayReader)
+            else day.features[int(i), :, :first]
+        )
+        if np.isfinite(early).any():
             problems.append(f"{day.tickers[int(i)]} has data before its first row")
     if problems:
         raise ChronologyError(f"{day.date}: " + "; ".join(problems))
@@ -976,7 +1438,8 @@ def verify_day(
         back = np.ascontiguousarray(arrays.features[i, :, first:].T)
         np.testing.assert_array_equal(back, np.asarray(r["features"], dtype=np.float32))
         if arrays.rows - first < MIN_ROWS:
-            assert not np.isfinite(arrays.targets["raw"][:, i]).any()
+            if np.isfinite(arrays.targets["raw"][:, i]).any():
+                raise AssertionError(f"{arrays.date} {arrays.tickers[i]}: short day")
             continue
         rel = (arrays.anchors - arrays.open_tod) // bar - first
         keep = (rel >= 0) & (rel < len(back))
@@ -987,188 +1450,10 @@ def verify_day(
         np.testing.assert_allclose(
             got, expect.astype(np.float32), rtol=1e-6, atol=0, equal_nan=True
         )
-        assert not np.isfinite(arrays.targets["raw"][~keep, i]).any()
-
-
-def convert_month(
-    month_dir: Path,
-    out_root: Path,
-    schedule=None,
-    *,
-    compress: bool = True,
-    keep_raw: bool = True,
-    verify_every: int = 1,
-    overwrite: bool = False,
-    horizons=DEFAULT_TARGET_HORIZONS,
-    types=None,
-    objective: Objective | None = None,
-    log=print,
-) -> dict:
-    """Write every day of one dense mosaic month. Returns the month index.
-
-    ``schedule`` is the holiday file (or schedule, or timeline) that gives
-    short days their early close. Every day is checked
-    against the timeline; ``verify_every`` also round-trips every Nth.
-    """
-    timeline = as_timeline(schedule)
-    month_dir, out_root = Path(month_dir), Path(out_root)
-    ym = f"{month_dir.parent.name}-{month_dir.name}"
-    mdir = month_dir_for(out_root, ym)
-    if (mdir / "index.json").is_file() and not overwrite:
-        log(f"{ym}: exists, skipping (--overwrite to rebuild)")
-        return json.loads((mdir / "index.json").read_text())
-    mdir.mkdir(parents=True, exist_ok=True)
-    t0 = time.time()
-    entries: list[dict] = []
-    n_days = n_verified = 0
-    scratch_root = tempfile.TemporaryDirectory(
-        prefix=f"daystore_{ym}_", dir=str(out_root)
-    )
-    try:
-        scratch = Path(scratch_root.name)
-        for date, records in _month_records_by_date(month_dir, scratch):
-            if not timeline.is_open(date):
-                log(f"{ym}: {len(records)} records on closed date {date}, dropped")
-                continue
-            arrays = build_day(
-                records,
-                date,
-                timeline,
-                horizons=horizons,
-                types=types,
-                objective=objective,
+        if np.isfinite(arrays.targets["raw"][~keep, i]).any():
+            raise AssertionError(
+                f"{arrays.date} {arrays.tickers[i]}: target off its session"
             )
-            if verify_every and n_days % verify_every == 0:
-                verify_day(arrays, records)
-                n_verified += 1
-            else:
-                check_chronology(arrays)
-            entries.append(
-                write_day(mdir / date, arrays, compress=compress, keep_raw=keep_raw)
-            )
-            n_days += 1
-    finally:
-        scratch_root.cleanup()
-    write_month_index(mdir, entries)
-    log(
-        f"{ym}: {n_days} days, {sum(e['n_tickers'] for e in entries)} ticker-days, "
-        f"{n_verified} verified, {sum(e['features_bytes'] for e in entries) / 1e9:.1f} GB raw "
-        f"({time.time() - t0:.0f}s)"
-    )
-    return json.loads((mdir / "index.json").read_text())
-
-
-def month_dir_for(root: Path, ym: str) -> Path:
-    return month_dir(root, ym)
-
-
-def _convert_one(args):
-    ym, month_dir, out_root, holiday_csv, kw = args
-    schedule = MarketSchedule(holiday_csv) if holiday_csv else None
-    return convert_month(
-        Path(month_dir),
-        Path(out_root),
-        schedule,
-        log=lambda m: print(m, flush=True),
-        **kw,
-    )
-
-
-def main(argv=None) -> int:
-    from stable_finance.dataset.datasets.market1t.spec import month_dirs
-
-    p = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    p.add_argument(
-        "--mosaic-dir",
-        default=os.environ.get("MOSAIC_DIR"),
-        required=not os.environ.get("MOSAIC_DIR"),
-        help="dense MDS mosaic root ($MOSAIC_DIR)",
-    )
-    p.add_argument(
-        "--out-dir",
-        default=os.environ.get("DAYSTORE_DIR"),
-        required=not os.environ.get("DAYSTORE_DIR"),
-        help="daystore root ($DAYSTORE_DIR)",
-    )
-    p.add_argument("--start", required=True, help="first month, YYYY-MM")
-    p.add_argument("--end", required=True, help="last month, YYYY-MM (inclusive)")
-    p.add_argument(
-        "--holiday-csv",
-        default=os.environ.get("HOLIDAY_CSV"),
-        help="market_holidays.csv ($HOLIDAY_CSV); short days need it",
-    )
-    p.add_argument("--workers", type=int, default=4, help="months in parallel")
-    p.add_argument("--no-compress", action="store_true", help="skip the .zst copy")
-    p.add_argument(
-        "--no-raw",
-        action="store_true",
-        help="keep only the .zst copy (archive host without readers)",
-    )
-    p.add_argument(
-        "--verify-every",
-        type=int,
-        default=1,
-        help="round-trip check every Nth day; 0 disables",
-    )
-    p.add_argument("--overwrite", action="store_true")
-    p.add_argument(
-        "--horizons",
-        nargs="+",
-        type=int,
-        default=list(DEFAULT_TARGET_HORIZONS),
-        help="target horizons in seconds (-1 measures to the close)",
-    )
-    p.add_argument(
-        "--window",
-        type=int,
-        default=None,
-        help="measurement (execution) window in seconds; default 60",
-    )
-    p.add_argument(
-        "--price",
-        choices=("vwap", "mid", "close"),
-        default=None,
-        help="price method of the return target (default: the schema's richest)",
-    )
-    args = p.parse_args(argv)
-
-    root, out_root = Path(args.mosaic_dir), Path(args.out_dir)
-    months = month_dirs(root, args.start, args.end)
-    if not months:
-        raise SystemExit(f"no months in [{args.start}, {args.end}] under {root}")
-    out_root.mkdir(parents=True, exist_ok=True)
-    kw = dict(
-        compress=not args.no_compress,
-        keep_raw=not args.no_raw,
-        verify_every=args.verify_every,
-        overwrite=args.overwrite,
-        objective=Objective(
-            horizons=tuple(args.horizons),
-            price=args.price,
-            window_seconds=args.window if args.window is not None else 60,
-        ),
-    )
-    jobs = [(ym, str(md), str(out_root), args.holiday_csv, kw) for ym, md in months]
-    if args.workers <= 1:
-        for job in jobs:
-            _convert_one(job)
-    else:
-        from concurrent.futures import ProcessPoolExecutor, as_completed
-
-        with ProcessPoolExecutor(max_workers=args.workers) as pool:
-            futures = {pool.submit(_convert_one, job): job[0] for job in jobs}
-            failed = []
-            for fut in as_completed(futures):
-                try:
-                    fut.result()
-                except Exception as exc:  # noqa: BLE001 - report and continue
-                    failed.append(futures[fut])
-                    print(f"{futures[fut]}: FAILED: {exc!r}", flush=True)
-            if failed:
-                raise SystemExit(f"{len(failed)} month(s) failed: {failed}")
-    return 0
 
 
 # ── evaluation inputs ────────────────────────────────────────────────────────
@@ -1186,72 +1471,83 @@ def decision_labels(dates: ArrayLike, anchors: ArrayLike) -> NDArray[np.str_]:
     return np.char.add(np.asarray(dates).astype("U10"), np.char.add("|", anchor))
 
 
-def _rows_reduce(
-    record: DayRecord, columns: list[int], lo: int, hi: int, how: str
-) -> np.ndarray:
-    """``(len(columns), N)`` reduction of the rows ``[lo, hi)`` of each column.
-
-    ``how`` is ``"mean"``, ``"min"`` or ``"max"`` over the finite values; a
-    name with none in the range, or a range off the session, is NaN.
-    """
-    out = np.full((len(columns), record.n_tickers), np.nan)
-    lo, hi = max(int(lo), 0), min(int(hi), record.rows)
-    if hi <= lo or not columns:
-        return out
-    block = np.asarray(
-        record.features[:, columns, lo:hi], dtype=np.float64
-    )  # (N, R, rows)
-    finite = np.isfinite(block)
-    any_finite = finite.any(axis=2)
-    if how == "mean":
-        value = np.where(finite, block, 0.0).sum(axis=2) / np.maximum(
-            finite.sum(axis=2), 1
-        )
-    elif how == "min":
-        value = np.where(finite, block, np.inf).min(axis=2)
-    else:
-        value = np.where(finite, block, -np.inf).max(axis=2)
-    out[:] = np.where(any_finite, value, np.nan).T
+def _open_days(days) -> list[DayReader]:
+    """Readers of ``days``; those opened here share one day's computed labels."""
+    objectives = RecentCache(1)
+    out = [
+        d if isinstance(d, DayReader) else DayRecord(d, objectives=objectives)
+        for d in days
+    ]
+    if not out:
+        raise ValueError("no days")
     return out
 
 
-def _closes_and_dollars(record: DayRecord) -> tuple[np.ndarray, np.ndarray]:
-    """Each name's last price of the day, and its dollar volume over the day."""
-    schema = record.schema
-    n = record.n_tickers
-    if schema.has("bid_price", "ask_price"):
-        bid, ask = (
-            np.asarray(record.features[:, schema.role_index(r), :], dtype=np.float64)
-            for r in ("bid_price", "ask_price")
-        )
-        price = np.where(
-            np.isfinite(bid) & np.isfinite(ask) & (bid > 0) & (ask >= bid),
-            (bid + ask) / 2,
-            np.nan,
-        )
-    else:
-        role = next((r for r in ("mid", "close", "vwap") if schema.has(r)), None)
-        price = (
-            np.asarray(record.features[:, schema.role_index(role), :], dtype=np.float64)
-            if role
-            else np.full((n, record.rows), np.nan)
-        )
-    finite = np.isfinite(price)
-    last = np.where(
-        finite.any(axis=1), record.rows - 1 - np.argmax(finite[:, ::-1], axis=1), 0
+def _execution_quotes(
+    record: DayReader,
+    grid: np.ndarray,
+    delay_seconds: int,
+    depth_seconds: int,
+    window_seconds: int | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """What an order meets after each anchor of ``grid``.
+
+    ``(A, N, 4)`` arrival quotes and sizes (:func:`_arrival_quotes`), and
+    ``(A, N, 2)`` the lowest ask and highest bid of the ``window_seconds``
+    after the anchor.
+    """
+    bar, n = record.bar_seconds, record.n_tickers
+    arrivals = np.full((len(grid), n, 4), np.nan)
+    best = np.full((len(grid), n, 2), np.nan)
+    stored = record.anchors_exec
+    at = [record._anchor_index.get(a) for a in grid.tolist()]
+    use_stored = (
+        stored is not None
+        and None not in at
+        and record.meta["exec_delay_seconds"] == delay_seconds
+        and record.meta["exec_depth_seconds"] == depth_seconds
     )
-    closes = np.where(finite.any(axis=1), price[np.arange(n), last], np.nan)
-    dollars = np.full(n, np.nan)
-    traded = next((r for r in ("vwap", "close", "mid") if schema.has(r)), None)
-    if schema.has("volume") and traded is not None:
-        volume = np.asarray(
-            record.features[:, schema.role_index("volume"), :], dtype=np.float64
-        )
-        paid = np.asarray(
-            record.features[:, schema.role_index(traded), :], dtype=np.float64
-        )
-        dollars = np.nan_to_num(volume * paid, nan=0.0).sum(axis=1)
-    return closes, dollars
+    if use_stored:
+        arrivals[:] = stored[at]
+    if (use_stored and window_seconds is None) or not len(grid):
+        return arrivals, best
+
+    # One span an anchor holds every row it needs, so that a compressed chunk
+    # is decoded once however many anchors fall in it.
+    depth_rows = max(1, -(-depth_seconds // bar))
+    row = (grid - record.open_tod) // bar
+    arrival = -(-(grid + delay_seconds - record.open_tod) // bar)
+    first, stop = arrival + 1 - depth_rows, arrival + 1
+    if window_seconds is not None:
+        window_stop = row + 1 + -(-window_seconds // bar)
+        first, stop = np.minimum(first, row + 1), np.maximum(stop, window_stop)
+    first = np.clip(first, 0, record.rows)
+    length = int((np.clip(stop, first, record.rows) - first).max())
+    first = np.minimum(first, record.rows - length)
+    if not length:
+        return arrivals, best
+    columns = _quote_columns(record.schema)
+    for idx in record._batches():
+        block = record.window(
+            np.repeat(idx, len(grid)),
+            np.tile(first, len(idx)),
+            length,
+            channels=columns,
+        ).reshape(len(idx), len(grid), len(columns), length)
+        for a in range(len(grid)):
+            quotes, lo = block[:, a], int(first[a])
+            if not use_stored and 0 <= arrival[a] < record.rows:
+                arrivals[a, idx] = _arrival_quotes(
+                    quotes,
+                    record.first_row[idx] - lo,
+                    int(arrival[a]) - lo,
+                    depth_rows,
+                )
+            if window_seconds is not None:
+                after = slice(max(int(row[a]) + 1 - lo, 0), max(window_stop[a] - lo, 0))
+                best[a, idx, 0] = _reduce_finite(quotes[:, 1, after], "min")
+                best[a, idx, 1] = _reduce_finite(quotes[:, 0, after], "max")
+    return arrivals, best
 
 
 def market_from_days(
@@ -1260,15 +1556,16 @@ def market_from_days(
     anchors: ArrayLike | None = None,
     roles: tuple[str, ...] | None = None,
     lookback: int = 0,
-    delay_seconds: int = 5,
-    depth_seconds: int = 5,
+    delay_seconds: int = DEFAULT_DELAY_SECONDS,
+    depth_seconds: int = DEFAULT_DEPTH_SECONDS,
     window_seconds: int | None = None,
-    industry_map: str | Path | None = None,
+    industry_map: str | Path | IndustryLookup | None = None,
 ) -> MarketData:
     """The market a day store recorded, as :class:`MarketData`, by role.
 
-    ``days`` are day-record paths or :class:`~stable_finance.dataset.datasets.market1t.daystore.DayRecord`
-    objects, in date order. Each decision is a (date, anchor) with ``anchors``
+    ``days`` are day-record paths or :class:`DayReader` objects (a day record,
+    or a day of a :class:`~stable_finance.dataset.datasets.market1t.store.Market1TStore`),
+    in date order; each is closed once read. Each decision is a (date, anchor) with ``anchors``
     in seconds past the origin (default: each day's own anchor grid) and is
     labelled by :func:`decision_labels`; assets are every ticker seen, sorted.
     A column is included for every role the store's schema maps (or just
@@ -1300,7 +1597,8 @@ def market_from_days(
       returns in the window (see
       :func:`~stable_finance.dataset.characteristics.trailing_from_days`).
     * ``time_trend``, always: the paper's months since June 1926.
-    * ``industry``, with ``industry_map``: the parquet written by
+    * ``industry``, with ``industry_map``: an :class:`IndustryLookup`, its
+      directory, or the parquet written by
       :func:`~stable_finance.dataset.datasets.market1t.ingest.build_industry_map`
       (``month``, ``ticker``, ``ff49``). Each decision reads its name's
       Fama-French 49 code for the decision's month, as a float, and NaN for
@@ -1313,9 +1611,7 @@ def market_from_days(
     ``market_cap`` column added by the caller.
     """
 
-    records = [d if isinstance(d, DayRecord) else DayRecord(d) for d in days]
-    if not records:
-        raise ValueError("no days")
+    records = _open_days(days)
     if lookback < 0 or lookback >= len(records):
         raise ValueError(
             f"lookback must leave at least one record to decide on; "
@@ -1342,19 +1638,14 @@ def market_from_days(
     sized = quoted and schema.has("bid_size", "ask_size")
     assets = np.asarray(sorted({str(t) for r in records for t in r.tickers}))
     asset_of = {ticker: i for i, ticker in enumerate(assets.tolist())}
-    quote_columns = (
-        [schema.role_index(r) for r in ("bid_price", "ask_price")] if quoted else []
-    )
-    size_columns = (
-        [schema.role_index(r) for r in ("bid_size", "ask_size")] if sized else []
-    )
 
     if lookback:
         closes = np.full((len(records), len(assets)), np.nan)
         dollars = np.full((len(records), len(assets)), np.nan)
         for i, record in enumerate(records):
             columns = [asset_of[str(t)] for t in record.tickers]
-            closes[i, columns], dollars[i, columns] = _closes_and_dollars(record)
+            closes[i, columns], dollars[i, columns] = record.closes_and_dollars().T
+            record.close()
         adv, idio, mvol = trailing_from_days(closes, dollars, lookback)
 
     labels, blocks = [], []
@@ -1378,50 +1669,36 @@ def market_from_days(
             record.anchors if anchors is None else np.asarray(anchors, dtype=np.int64)
         )
         columns = [asset_of[str(t)] for t in record.tickers]
-        bar = record.bar_seconds
-        depth_rows = max(1, -(-depth_seconds // bar))
         trend = float(months_since_1926(np.datetime64(record.date, "s"))[()])
-        for anchor in grid:
-            values = record.market_at(int(anchor), wanted)
+        if quoted:
+            arrivals, best = _execution_quotes(
+                record, grid, delay_seconds, depth_seconds, window_seconds
+            )
+        for a, anchor in enumerate(grid.tolist()):
             block = np.full((len(wanted), len(assets)), np.nan)
-            block[:, columns] = values
+            block[:, columns] = record.market_at(anchor, wanted)
             blocks.append(block)
-            labels.append((record.date, int(anchor)))
-            row = record.anchor_row(int(anchor))
-            arrival = -(-(int(anchor) + delay_seconds - record.open_tod) // bar)
-            for name in extra:
-                extra[name].append(np.full(len(assets), np.nan))
-            if quoted and 0 <= arrival < record.rows:
-                live = record.first_row <= arrival
-                touch = np.asarray(
-                    record.features[:, quote_columns, arrival], dtype=np.float64
-                )
-                touch[~live] = np.nan
-                extra["exec_bid_price"][-1][columns] = touch[:, 0]
-                extra["exec_ask_price"][-1][columns] = touch[:, 1]
-                if sized:
-                    sizes = _rows_reduce(
-                        record,
-                        size_columns,
-                        arrival + 1 - depth_rows,
-                        arrival + 1,
-                        "mean",
+            labels.append((record.date, anchor))
+            for values in extra.values():
+                values.append(np.full(len(assets), np.nan))
+            if quoted:
+                for k, name in enumerate(
+                    (
+                        "exec_bid_price",
+                        "exec_ask_price",
+                        "book_bid_size",
+                        "book_ask_size",
                     )
-                    extra["book_bid_size"][-1][columns] = sizes[0]
-                    extra["book_ask_size"][-1][columns] = sizes[1]
-            if window_seconds is not None and quoted:
-                lo, hi = row + 1, row + 1 + -(-window_seconds // bar)
-                extra["window_best_buy"][-1][columns] = _rows_reduce(
-                    record, quote_columns[1:], lo, hi, "min"
-                )[0]
-                extra["window_best_sell"][-1][columns] = _rows_reduce(
-                    record, quote_columns[:1], lo, hi, "max"
-                )[0]
+                ):
+                    extra[name][-1][columns] = arrivals[a, :, k]
+                extra["window_best_buy"][-1][columns] = best[a, :, 0]
+                extra["window_best_sell"][-1][columns] = best[a, :, 1]
             if lookback:
                 extra["adv"][-1][:] = adv[i]
                 extra["idio_vol"][-1][:] = idio[i]
                 extra["market_vol"][-1][:] = mvol[i]
             extra["time_trend"][-1][:] = trend
+        record.close()
     stacked = np.stack(blocks, axis=1)  # (roles, decisions, assets)
     decisions = decision_labels([d for d, _ in labels], [a for _, a in labels])
     columns = {role: stacked[k] for k, role in enumerate(wanted)}
@@ -1473,9 +1750,7 @@ def forward_returns_from_days(
     to the close have no fixed length and are not accepted here.
     """
 
-    records = [d if isinstance(d, DayRecord) else DayRecord(d) for d in days]
-    if not records:
-        raise ValueError("no days")
+    records = _open_days(days)
     resolved = [(objective or r.default_objective).resolve(r.schema) for r in records]
     keys = {o.key for o in resolved}
     if len(keys) != 1:
@@ -1510,11 +1785,8 @@ def forward_returns_from_days(
                 block[columns] = values[row, :, ti, :]
             blocks.append(block)
             labels.append((record.date, int(anchor)))
+        record.close()
     decisions = decision_labels([d for d, _ in labels], [a for _, a in labels])
     return ForwardReturns(
         np.stack(blocks), decisions, assets, np.asarray(objective.horizons)
     )
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
