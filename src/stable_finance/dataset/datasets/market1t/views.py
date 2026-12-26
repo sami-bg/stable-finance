@@ -135,7 +135,7 @@ def sparse_to_dense_grid(
     if ts_close_sec <= ts_open_sec:
         raise ValueError("session close must be after its open")
 
-    canonical = np.arange(ts_open_sec, ts_close_sec, int(bar_seconds), dtype=np.int32)
+    canonical = np.arange(ts_open_sec, ts_close_sec, int(bar_seconds), dtype=np.int64)
     n_rows, n_features = len(canonical), features.shape[1]
     dense = np.full((n_rows, n_features), np.nan, dtype=dtype)
 
@@ -1018,35 +1018,34 @@ class PanelCache:
         panel = self.load(month, key)
         for start in range(0, len(panel.views), batch_size):
             stop = min(start + batch_size, len(panel.views))
-            sl = slice(start, stop)
-            observations = []
-            for index in range(start, stop):
-                observations.append(
-                    PanelObservation(
-                        date=str(panel.dates[index]),
-                        ticker=str(panel.tickers[index]),
-                        anchor=int(panel.anchors[index]),
-                        view=np.asarray(panel.views[index], dtype=np.float32),
-                        metadata=ViewMetadata(
-                            start_seconds=float(panel.starts[index]),
-                            end_seconds=float(panel.ends[index]),
-                            aggregation_seconds=float(panel.aggregations[index]),
-                            normalization_means=panel.normalization_means[index],
-                            normalization_scales=panel.normalization_scales[index],
-                        ),
-                        target=panel.targets[index],
-                        raw_target=panel.raw_targets[index],
-                        quote=None if panel.quotes is None else panel.quotes[index],
-                    )
+            batch = np.asarray(panel.views[start:stop], dtype=np.float32)
+            observations = [
+                PanelObservation(
+                    date=str(panel.dates[index]),
+                    ticker=str(panel.tickers[index]),
+                    anchor=int(panel.anchors[index]),
+                    view=batch[offset],
+                    metadata=ViewMetadata(
+                        start_seconds=float(panel.starts[index]),
+                        end_seconds=float(panel.ends[index]),
+                        aggregation_seconds=float(panel.aggregations[index]),
+                        normalization_means=panel.normalization_means[index],
+                        normalization_scales=panel.normalization_scales[index],
+                    ),
+                    target=panel.targets[index],
+                    raw_target=panel.raw_targets[index],
+                    quote=None if panel.quotes is None else panel.quotes[index],
                 )
-            yield np.asarray(panel.views[sl], dtype=np.float32), observations
+                for offset, index in enumerate(range(start, stop))
+            ]
+            yield batch, observations
 
     def build(self, month: str, key: dict, batches, *, overwrite=False) -> Path:
         directory = self.directory(month, key)
         if self.is_built(month, key) and not overwrite:
             return directory
         directory.parent.mkdir(parents=True, exist_ok=True)
-        lock = open(directory.with_suffix(".lock"), "w")
+        lock = open(directory.with_suffix(".lock"), "w")  # noqa: SIM115
         try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1256,10 +1255,23 @@ def draw_cell(
 # ── the K-stack of the per-view transforms ───────────────────────────────────
 
 
-try:  # the fast path; numpy stays the reference and the fallback
-    import torch as _torch
-except ModuleNotFoundError:  # pragma: no cover - stable-finance has no torch dependency
-    _torch = None
+def _torch_module():
+    """Import PyTorch on demand so importing ``views`` does not load ``torch``."""
+    try:
+        import torch
+    except ModuleNotFoundError:  # pragma: no cover
+        return None
+    return torch
+
+
+_torch_module_cached = None
+
+
+def _torch_runtime():
+    global _torch_module_cached
+    if _torch_module_cached is None:
+        _torch_module_cached = _torch_module()
+    return _torch_module_cached
 
 
 def aggregate_cell(
@@ -1295,11 +1307,12 @@ def aggregate_cell(
     if factor == 1:
         return np.asarray(x, dtype=np.float64).copy()
     if use_torch is None:
-        use_torch = _torch is not None
+        use_torch = _torch_runtime() is not None
     if use_torch:
-        if _torch is None:
+        torch_mod = _torch_runtime()
+        if torch_mod is None:
             raise RuntimeError("torch is not installed")
-        return _aggregate_cell_torch(np.asarray(x), factor, schema)
+        return _aggregate_cell_torch(np.asarray(x), factor, schema, torch_mod)
     T = W // factor
     part = np.asarray(x).reshape(K, C, T, factor)
     out = np.empty((K, C, T), dtype=np.float64)
@@ -1335,12 +1348,12 @@ def aggregate_cell(
 
 
 def _aggregate_cell_torch(
-    x: np.ndarray, factor: int, schema: FeatureSchema
+    x: np.ndarray, factor: int, schema: FeatureSchema, torch
 ) -> np.ndarray:
     K, C, W = x.shape
     T = W // factor
-    part = _torch.from_numpy(x).reshape(K, C, T, factor)
-    out = _torch.empty((K, C, T), dtype=_torch.float64)
+    part = torch.from_numpy(x).reshape(K, C, T, factor)
+    out = torch.empty((K, C, T), dtype=torch.float64)
     rules = schema.aggregation_rules
     weight_index = volume_index(schema)
     for index, column in enumerate(schema.columns):
@@ -1351,70 +1364,100 @@ def _aggregate_cell_torch(
         elif rule == "first":
             out[:, index] = values[..., 0]
         elif rule == "mean":
-            out[:, index] = _torch.nanmean(values.double(), -1)
+            out[:, index] = torch.nanmean(values.double(), -1)
         elif rule == "max":
             out[:, index] = values.amax(-1)
         elif rule == "min":
             out[:, index] = values.amin(-1)
         elif rule == "sum":
-            out[:, index] = values.sum(-1, dtype=_torch.float64)
+            out[:, index] = values.sum(-1, dtype=torch.float64)
         elif rule == "vwap":
             if weight_index is None:
-                out[:, index] = values.sum(-1, dtype=_torch.float64) / factor
+                out[:, index] = values.sum(-1, dtype=torch.float64) / factor
                 continue
             volume = part[:, weight_index]
-            total = volume.sum(-1, dtype=_torch.float64)
+            total = volume.sum(-1, dtype=torch.float64)
             products = values.double() * volume.double()
-            numerator = _torch.nan_to_num(products, nan=0.0).sum(-1)
-            out[:, index] = _torch.where(total > 0, numerator / total, _torch.nan)
+            numerator = torch.nan_to_num(products, nan=0.0).sum(-1)
+            out[:, index] = torch.where(total > 0, numerator / total, torch.nan)
     return out.numpy()
 
 
+def last_traded_vwap(
+    vwap: np.ndarray, counts: np.ndarray | None, fill: np.ndarray
+) -> np.ndarray:
+    """``(K,)`` float64: each row's last finite, traded VWAP in ``(K, rows)``, else ``fill``.
+
+    A bar traded when its count is positive; ``counts=None`` takes any finite VWAP.
+    """
+    valid = np.isfinite(vwap)
+    if counts is not None:
+        valid &= counts > 0
+    out = np.array(fill, dtype=np.float64)
+    found = valid.any(axis=1)
+    if found.any():
+        last = vwap.shape[1] - 1 - np.argmax(valid[found, ::-1], axis=1)
+        out[found] = vwap[found, last]
+    return out
+
+
 def prior_vwaps(
-    grid: np.ndarray,
+    grid: np.ndarray | None,
     idx: np.ndarray,
     start_row: int,
     *,
     schema: FeatureSchema | None = None,
     lookback: int = 3600,
+    precomputed: np.ndarray | None = None,
+    anchors_row: np.ndarray | None = None,
 ) -> np.ndarray:
     """``transforms.prior_vwap`` per stock: the last traded VWAP before the window.
 
-    ``grid`` is channel-major ``(N, C, rows)``. Scans a ``lookback`` of rows first (the prior is almost always seconds
-    away) and only then the whole prefix, per stock; NaN when nothing traded
-    before the window, which is what ``None`` means in the scalar version.
-    All NaN for a schema with no ``vwap`` column.
+    ``grid`` is channel-major ``(N, C, rows)``; only its count and VWAP
+    channels are read, over the look-back and then, for the stocks that did
+    not trade in it, over the rows before.
+
+    ``precomputed`` ``(N, A)`` holds the answer at the rows ``anchors_row``
+    ``(A,)``. A ``start_row`` on one of them reads no grid; one after it scans
+    only the rows in between, so ``grid=None`` is accepted there alone.
     """
     schema = default_schema(schema)
     vwap_index = schema.optional_index("vwap")
     count_index = trade_count_index(schema)
-    idx = np.asarray(idx)
+    idx = np.asarray(idx, dtype=np.int64)
+    start_row = int(start_row)
     out = np.full(len(idx), np.nan, dtype=np.float64)
-    if start_row <= 0 or vwap_index is None:
+    if start_row <= 0 or vwap_index is None or len(idx) == 0:
         return out
-    if count_index is None:
-        count_index = vwap_index  # finite VWAP is the only evidence of a trade
-    # One read for the whole cell (a memmap slice costs ~50 us of overhead
-    # regardless of size); the full-prefix scan below is the rare fallback.
-    lo = max(0, start_row - lookback)
-    block = np.asarray(
-        grid[idx][:, [count_index, vwap_index], lo:start_row]
-    )  # (K, 2, n)
-    valid = np.isfinite(block[:, 1])
-    if count_index != vwap_index:
-        valid &= block[:, 0] > 0
-    found = valid.any(axis=1)
-    last = block.shape[-1] - 1 - np.argmax(valid[:, ::-1], axis=1)
-    out[found] = block[found, 1, last[found]]
-    if lo > 0 and not found.all():
-        for k in np.flatnonzero(~found):
-            counts = np.asarray(grid[idx[k], count_index, :lo])
-            vwaps = np.asarray(grid[idx[k], vwap_index, :lo])
-            ok = np.isfinite(vwaps) & (
-                (counts > 0) if count_index != vwap_index else True
-            )
-            if ok.any():
-                out[k] = float(vwaps[np.flatnonzero(ok)[-1]])
+
+    lo, anchored = max(0, start_row - lookback), False
+    if precomputed is not None and anchors_row is not None and len(anchors_row):
+        a = int(np.searchsorted(anchors_row, start_row, side="right")) - 1
+        if a >= 0:
+            out = np.asarray(precomputed[idx, a], dtype=np.float64)
+            lo, anchored = max(0, int(anchors_row[a])), True
+            if lo == start_row:
+                return out
+    if grid is None:
+        raise ValueError(
+            f"row {start_row} is not a precomputed anchor row, so its prior VWAP "
+            "needs the grid"
+        )
+
+    def scan(rows: np.ndarray, first: int, stop: int, fill: np.ndarray) -> np.ndarray:
+        counts = (
+            None
+            if count_index is None
+            else np.asarray(grid[rows, count_index, first:stop])
+        )
+        return last_traded_vwap(
+            np.asarray(grid[rows, vwap_index, first:stop]), counts, fill
+        )
+
+    out = scan(idx, lo, start_row, out)
+    missing = np.flatnonzero(np.isnan(out))
+    if lo > 0 and not anchored and len(missing):
+        out[missing] = scan(idx[missing], 0, lo, out[missing])
     return out
 
 
@@ -1469,30 +1512,45 @@ def normalize_cell(
 
 
 def build_cell_views(
-    grid: np.ndarray,
+    grid: np.ndarray | None,
     idx: np.ndarray,
     draw: CellDraw,
     *,
     groups: list[tuple[list[int], bool]],
     schema: FeatureSchema | None = None,
     window: np.ndarray | None = None,
+    prior: np.ndarray | None = None,
+    precomputed_prior: np.ndarray | None = None,
+    anchors_row: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """K normalized views of one cell: ``(K, C, L)`` float64 and ``(K, G, 2)`` stats.
 
     ``grid`` is the day's channel-major ``(N, C, rows)`` array (a memmap is
     fine: only the K windows and the VWAP look-back are read). Pass ``window``
-    when the ``(K, C, W)`` slice is already in hand. NaN left after the VWAP fill --
-    a quote column NaN inside a feasible window cannot happen on the dense
-    grid -- is zeroed, as every view builder does.
+    when the ``(K, C, W)`` slice is already in hand, and ``prior`` (or
+    ``precomputed_prior`` + ``anchors_row``) to avoid backward scans. NaN left
+    after the VWAP fill -- a quote column NaN inside a feasible window cannot
+    happen on the dense grid -- is zeroed, as every view builder does.
     """
     schema = default_schema(schema)
+    idx_arr = np.asarray(idx, dtype=np.int64)
     if window is None:
+        if grid is None:
+            raise ValueError("either grid or window must be supplied")
         window = np.asarray(
-            grid[np.asarray(idx), :, draw.start_row : draw.start_row + draw.window]
+            grid[idx_arr, :, draw.start_row : draw.start_row + draw.window]
         )
     views = aggregate_cell(window, draw.aggregation, schema=schema)
-    prior = prior_vwaps(grid, np.asarray(idx), draw.start_row, schema=schema)
-    ffill_vwap_cell(views, prior, schema=schema)
+    if prior is None:
+        prior = prior_vwaps(
+            grid,
+            idx_arr,
+            draw.start_row,
+            schema=schema,
+            precomputed=precomputed_prior,
+            anchors_row=anchors_row,
+        )
+    ffill_vwap_cell(views, np.asarray(prior, dtype=np.float64), schema=schema)
     stats = normalize_cell(views, groups)
     if np.isnan(views).any():
         np.nan_to_num(views, copy=False, nan=0.0)
@@ -1501,22 +1559,32 @@ def build_cell_views(
 
 # ── panel market data ────────────────────────────────────────────────────────
 
+_ROW_KEY_DTYPE = np.dtype(
+    [("date", np.int32), ("anchor", np.int64), ("ticker", np.int32)]
+)
 
-def _row_keys(
-    dates: ArrayLike, anchors: ArrayLike, tickers: ArrayLike
-) -> NDArray[np.str_]:
-    """The join key, as one string per row.
 
-    A structured dtype or a tuple list would both work; a single string column
-    is used because it makes the key visible in any debugger and because the
-    dict lookup that follows is the same cost either way.
-    """
-    date = np.asarray(dates).astype("U10")
-    anchor = np.char.mod("%d", np.asarray(anchors).astype(np.int64))
-    ticker = np.asarray(tickers).astype("U8")
-    return np.char.add(
-        np.char.add(date, np.char.add("|", anchor)), np.char.add("|", ticker)
-    )
+def _encode_against(vocab: NDArray[np.str_], values: ArrayLike) -> NDArray[np.int32]:
+    """Encode strings against a sorted vocabulary; unseen strings map to ``-1``."""
+    arr = np.asarray(values, dtype=str)
+    if not len(arr) or not len(vocab):
+        return np.full(len(arr), -1, dtype=np.int32)
+    pos = np.searchsorted(vocab, arr)
+    safe = np.minimum(pos, len(vocab) - 1)
+    hit = (pos < len(vocab)) & (vocab[safe] == arr)
+    return np.where(hit, pos, -1).astype(np.int32)
+
+
+def _pack_row_keys(
+    date_ids: NDArray[np.int32],
+    anchors: NDArray[np.int64],
+    ticker_ids: NDArray[np.int32],
+) -> NDArray:
+    keys = np.empty(len(anchors), dtype=_ROW_KEY_DTYPE)
+    keys["date"] = date_ids
+    keys["anchor"] = anchors
+    keys["ticker"] = ticker_ids
+    return keys
 
 
 def find_cached_month(
@@ -1661,14 +1729,41 @@ class MarketPanel:
         carries no quote, so it would be priced as a free trade in a market
         that never existed.
         """
-        keys = _row_keys(self.dates, self.anchors, self.tickers)
-        if len(np.unique(keys)) != len(keys):
-            raise RuntimeError(f"{self.month} panel has duplicate row keys")
-        lookup = {key: index for index, key in enumerate(keys.tolist())}
-        wanted = _row_keys(dates, anchors, tickers)
-        return np.array(
-            [lookup.get(key, -1) for key in wanted.tolist()], dtype=np.int64
+        date_vocab, self_d = np.unique(
+            np.asarray(self.dates, dtype=str), return_inverse=True
         )
+        ticker_vocab, self_t = np.unique(
+            np.asarray(self.tickers, dtype=str), return_inverse=True
+        )
+        self_keys = _pack_row_keys(
+            self_d.astype(np.int32, copy=False),
+            np.asarray(self.anchors, dtype=np.int64),
+            self_t.astype(np.int32, copy=False),
+        )
+        order = np.argsort(self_keys, kind="mergesort")
+        sorted_keys = self_keys[order]
+        if len(sorted_keys) > 1 and (sorted_keys[1:] == sorted_keys[:-1]).any():
+            raise RuntimeError(f"{self.month} panel has duplicate row keys")
+
+        q_anchors = np.asarray(anchors, dtype=np.int64)
+        if not len(q_anchors):
+            return np.empty(0, dtype=np.int64)
+        if not len(sorted_keys):
+            return np.full(len(q_anchors), -1, dtype=np.int64)
+
+        q_d = _encode_against(date_vocab, dates)
+        q_t = _encode_against(ticker_vocab, tickers)
+        valid = (q_d >= 0) & (q_t >= 0)
+        out = np.full(len(q_anchors), -1, dtype=np.int64)
+        if not valid.any():
+            return out
+        q_keys = _pack_row_keys(q_d[valid], q_anchors[valid], q_t[valid])
+        pos = np.searchsorted(sorted_keys, q_keys)
+        safe = np.minimum(pos, len(sorted_keys) - 1)
+        hit = (pos < len(sorted_keys)) & (sorted_keys[safe] == q_keys)
+        matched = np.flatnonzero(valid)[hit]
+        out[matched] = order[pos[hit]]
+        return out
 
     def take(self, index: ArrayLike) -> dict[str, NDArray[np.float64]]:
         """Quotes, half-spread and raw targets for aligned rows; NaN on a miss.

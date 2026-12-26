@@ -262,16 +262,29 @@ def load_year(
 
 
 def decision_dates(decisions: ArrayLike) -> NDArray[np.str_]:
-    """Each decision's trading day, ``YYYY-MM-DD`` in New York, from epoch seconds."""
+    """Each decision's trading day, ``YYYY-MM-DD`` in New York, from epoch seconds.
+
+    Vectorized via unique UTC-hour lookup: ``America/New_York`` offsets and DST
+    transitions fall strictly on whole UTC hour boundaries, so every timestamp
+    within a UTC hour shares the exact same New York calendar date.
+    """
     stamps = np.asarray(decisions)
+    if stamps.size == 0:
+        return np.empty(stamps.shape, dtype="U10")
     if stamps.dtype.kind == "M":
-        stamps = stamps.astype("datetime64[s]").astype(np.int64)
-    return np.asarray(
+        sec = stamps.astype("datetime64[s]").astype(np.int64)
+    else:
+        sec = stamps.astype(np.int64, copy=False)
+    hours = np.floor_divide(sec.ravel(), 3600)
+    unique_hours, inverse = np.unique(hours, return_inverse=True)
+    hour_dates = np.array(
         [
-            dt.datetime.fromtimestamp(int(s), EASTERN_TIME).strftime("%Y-%m-%d")
-            for s in stamps.tolist()
-        ]
+            dt.datetime.fromtimestamp(int(h) * 3600, EASTERN_TIME).strftime("%Y-%m-%d")
+            for h in unique_hours.tolist()
+        ],
+        dtype="U10",
     )
+    return hour_dates[inverse].reshape(stamps.shape)
 
 
 class CostTable:
