@@ -49,7 +49,11 @@ def volatilities(daily, when, lookback, min_days: int = MIN_DAYS):
     equal-weighted mean of the names observed each day; each name's
     idiosyncratic volatility is the residual of its daily returns on it.
     """
-    days = np.unique(np.concatenate([d for d, _, _ in daily])) if daily else np.zeros(0, int)
+    days = (
+        np.unique(np.concatenate([d for d, _, _ in daily]))
+        if daily
+        else np.zeros(0, int)
+    )
     panel = np.full((len(days), len(daily)), np.nan)
     ends = np.zeros(len(days), dtype=np.int64)
     for j, (d, e, r) in enumerate(daily):
@@ -57,15 +61,15 @@ def volatilities(daily, when, lookback, min_days: int = MIN_DAYS):
         panel[rows, j] = r
         np.maximum.at(ends, rows, e)
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)          # an all-NaN day is NaN
+        warnings.simplefilter("ignore", RuntimeWarning)  # an all-NaN day is NaN
         market = np.nanmean(panel, axis=1) if len(days) else np.zeros(0)
     lo = np.searchsorted(ends, when - lookback, side="right")
     hi = np.searchsorted(ends, when, side="right")
     idio = np.full((len(when), len(daily)), np.nan)
     mvol = np.full(len(when), np.nan)
     for t in range(len(when)):
-        m = market[lo[t]:hi[t]]
-        rows = panel[lo[t]:hi[t]]
+        m = market[lo[t] : hi[t]]
+        rows = panel[lo[t] : hi[t]]
         ok_m = np.isfinite(m)
         if ok_m.sum() >= min_days:
             mvol[t] = np.std(m[ok_m], ddof=1) * np.sqrt(252) * 100
@@ -97,14 +101,21 @@ def average_daily_dollar_volume(stamps, volume, price, when, lookback):
     lo = np.searchsorted(stamps, when - lookback, side="right")
     hi = np.searchsorted(stamps, when, side="right")
     # Days in the window: those starting inside it, plus the one straddling its start.
-    n_days = days_seen[hi] - days_seen[lo] + (lo < hi).astype(np.int64) * (
-        ~new_day[np.minimum(lo, max(len(day) - 1, 0))] if len(day) else 0)
+    n_days = (
+        days_seen[hi]
+        - days_seen[lo]
+        + (lo < hi).astype(np.int64)
+        * (~new_day[np.minimum(lo, max(len(day) - 1, 0))] if len(day) else 0)
+    )
     with np.errstate(invalid="ignore", divide="ignore"):
-        return np.where(n_days > 0, (total[hi] - total[lo]) / np.maximum(n_days, 1), np.nan)
+        return np.where(
+            n_days > 0, (total[hi] - total[lo]) / np.maximum(n_days, 1), np.nan
+        )
 
 
-def trailing_from_days(closes, dollars, lookback: int, min_days: int = MIN_DAYS
-                       ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+def trailing_from_days(
+    closes, dollars, lookback: int, min_days: int = MIN_DAYS
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """``adv``, ``idio_vol`` and ``market_vol`` for each day of a day-by-day panel.
 
     ``closes`` and ``dollars`` are ``(days, names)``: each day's closing price
@@ -123,10 +134,12 @@ def trailing_from_days(closes, dollars, lookback: int, min_days: int = MIN_DAYS
         raise ValueError("lookback must be at least one day")
     n_days, n_names = closes.shape
     traded = np.isfinite(dollars) & (dollars > 0)
-    total = np.concatenate([np.zeros((1, n_names)), np.cumsum(np.where(traded, dollars, 0.0), axis=0)])
+    total = np.concatenate(
+        [np.zeros((1, n_names)), np.cumsum(np.where(traded, dollars, 0.0), axis=0)]
+    )
     count = np.concatenate([np.zeros((1, n_names)), np.cumsum(traded, axis=0)])
     rows = np.arange(n_days)
-    lo, hi = np.maximum(rows - lookback, 0), rows               # days [lo, hi) precede r
+    lo, hi = np.maximum(rows - lookback, 0), rows  # days [lo, hi) precede r
     n = count[hi] - count[lo]
     with np.errstate(invalid="ignore", divide="ignore"):
         adv = np.where(n > 0, (total[hi] - total[lo]) / np.maximum(n, 1), np.nan)

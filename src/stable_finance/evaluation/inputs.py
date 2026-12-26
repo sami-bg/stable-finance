@@ -78,14 +78,20 @@ def epoch_seconds(values) -> NDArray[np.int64]:
         return array.astype("datetime64[s]").astype(np.int64)
     if array.dtype.kind in "iu":
         return array.astype(np.int64)
-    if array.dtype.kind == "f" and np.all(np.isfinite(array)) and np.all(array == np.floor(array)):
+    if (
+        array.dtype.kind == "f"
+        and np.all(np.isfinite(array))
+        and np.all(array == np.floor(array))
+    ):
         return array.astype(np.int64)
     raise TypeError(f"cannot read timestamps of dtype {array.dtype}")
 
 
 def _window_prices(stamps, prices, weights, starts, window):
     """Weighted mean price over ``(start, start + window]`` for each start."""
-    numerator = np.concatenate([[0.0], np.cumsum(np.nan_to_num(prices * weights, nan=0.0))])
+    numerator = np.concatenate(
+        [[0.0], np.cumsum(np.nan_to_num(prices * weights, nan=0.0))]
+    )
     weight = np.concatenate([[0.0], np.cumsum(weights)])
     lo = np.searchsorted(stamps, starts, side="right")
     hi = np.searchsorted(stamps, starts + window, side="right")
@@ -126,7 +132,9 @@ def _estimated_half_spread(stamps, high, low, close, when, lookback):
     total = np.concatenate([[0.0], np.cumsum(np.where(good, terms, 0.0))])
     count = np.concatenate([[0], np.cumsum(good)])
     lo = np.searchsorted(stamps, when - lookback, side="right")
-    hi = np.maximum(np.searchsorted(stamps, when, side="right") - 1, lo)  # pairs [lo, hi)
+    hi = np.maximum(
+        np.searchsorted(stamps, when, side="right") - 1, lo
+    )  # pairs [lo, hi)
     n = count[hi] - count[lo]
     with np.errstate(invalid="ignore", divide="ignore"):
         mean = np.where(n > 0, (total[hi] - total[lo]) / np.maximum(n, 1), np.nan)
@@ -188,26 +196,39 @@ def evaluation_inputs(
         raise KeyError(f"table has no columns {missing}")
     price = resolve_price(schema, price)
     stamps = epoch_seconds(frame[time])
-    values = np.column_stack([np.asarray(frame[c], dtype=np.float64) for c in schema.columns])
-    labels = (np.asarray(frame[asset]).astype(str) if asset is not None and asset in columns
-              else np.full(len(stamps), "series"))
+    values = np.column_stack(
+        [np.asarray(frame[c], dtype=np.float64) for c in schema.columns]
+    )
+    labels = (
+        np.asarray(frame[asset]).astype(str)
+        if asset is not None and asset in columns
+        else np.full(len(stamps), "series")
+    )
     when = epoch_seconds(np.asarray(decisions))
     hs = np.asarray(horizons, dtype=np.int64).ravel()
     if when.ndim != 1 or not len(when) or not len(hs) or (hs <= 0).any():
-        raise ValueError("decisions must be a non-empty 1-D array and horizons positive seconds")
+        raise ValueError(
+            "decisions must be a non-empty 1-D array and horizons positive seconds"
+        )
     if window_seconds < 1:
         raise ValueError("window_seconds must be positive")
     if delay_seconds < 0 or depth_seconds < 1:
-        raise ValueError("delay_seconds must be non-negative and depth_seconds positive")
+        raise ValueError(
+            "delay_seconds must be non-negative and depth_seconds positive"
+        )
     quoted = schema.has("bid_price", "ask_price")
     sized = quoted and schema.has("bid_size", "ask_size")
     if spread_lookback is not None:
         if schema.has("bid_price", "ask_price"):
-            raise ValueError("the table has quotes, so its spread is observed; "
-                             "spread_lookback estimates one only for bars")
+            raise ValueError(
+                "the table has quotes, so its spread is observed; "
+                "spread_lookback estimates one only for bars"
+            )
         if not schema.has("high", "low", "close"):
-            raise ValueError("spread_lookback estimates the spread from high, low and "
-                             "close, which the schema does not all map")
+            raise ValueError(
+                "spread_lookback estimates the spread from high, low and "
+                "close, which the schema does not all map"
+            )
         if spread_lookback < 1:
             raise ValueError("spread_lookback must be positive seconds")
     if adv_lookback is not None:
@@ -220,8 +241,14 @@ def evaluation_inputs(
     adv_price = next((r for r in ("vwap", "close", "mid") if schema.has(r)), None)
     if adv_lookback is not None and adv_price is None:
         raise ValueError("adv_lookback needs a price: vwap, close or mid")
-    buy_role, sell_role = next(((b, s) for b, s in (("ask_price", "bid_price"), ("low", "high"))
-                                if schema.has(b, s)), (None, None))
+    buy_role, sell_role = next(
+        (
+            (b, s)
+            for b, s in (("ask_price", "bid_price"), ("low", "high"))
+            if schema.has(b, s)
+        ),
+        (None, None),
+    )
     assets = np.unique(labels)
     roles = tuple(schema.role_map)
     returns = np.full((len(when), len(assets), len(hs)), np.nan)
@@ -229,16 +256,21 @@ def evaluation_inputs(
     best = np.full((2, len(when), len(assets)), np.nan)
     estimated = np.full((len(when), len(assets)), np.nan)
     adv = np.full((len(when), len(assets)), np.nan)
-    arrival = np.full((4, len(when), len(assets)), np.nan)   # bid, ask, bid size, ask size
-    daily = []                                   # per asset: (day end stamps, returns)
+    arrival = np.full(
+        (4, len(when), len(assets)), np.nan
+    )  # bid, ask, bid size, ask size
+    daily = []  # per asset: (day end stamps, returns)
     role_columns = [schema.role_index(r) for r in roles]
     for j, name in enumerate(assets):
         rows = np.flatnonzero(labels == name)
         order = rows[np.argsort(stamps[rows], kind="stable")]
         ts, x = stamps[order], values[order]
         p = price_values(x, schema, price)
-        w = (np.nan_to_num(x[:, schema.role_index("volume")], nan=0.0) if price == "vwap"
-             else np.isfinite(p).astype(np.float64))
+        w = (
+            np.nan_to_num(x[:, schema.role_index("volume")], nan=0.0)
+            if price == "vwap"
+            else np.isfinite(p).astype(np.float64)
+        )
         base = _window_prices(ts, p, w, when, window_seconds)
         for k, h in enumerate(hs):
             forward = _window_prices(ts, p, w, when + h, window_seconds)
@@ -246,20 +278,30 @@ def evaluation_inputs(
                 returns[:, j, k] = np.where(base != 0, forward / base - 1.0, np.nan)
         lo = np.searchsorted(ts, when, side="right")
         hi = np.searchsorted(ts, when + window_seconds, side="right")
-        buy, sell = ((p, p) if buy_role is None else
-                     (x[:, schema.role_index(buy_role)], x[:, schema.role_index(sell_role)]))
+        buy, sell = (
+            (p, p)
+            if buy_role is None
+            else (x[:, schema.role_index(buy_role)], x[:, schema.role_index(sell_role)])
+        )
         best[0, :, j] = _range_extreme(buy, lo, hi, np.minimum, np.inf)
         best[1, :, j] = _range_extreme(sell, lo, hi, np.maximum, -np.inf)
         if vol_lookback is not None:
             daily.append(daily_returns(ts, p))
         if adv_lookback is not None:
             adv[:, j] = average_daily_dollar_volume(
-                ts, x[:, schema.role_index("volume")], x[:, schema.role_index(adv_price)],
-                when, adv_lookback)
+                ts,
+                x[:, schema.role_index("volume")],
+                x[:, schema.role_index(adv_price)],
+                when,
+                adv_lookback,
+            )
         if spread_lookback is not None:
             estimated[:, j] = _estimated_half_spread(
-                ts, *(x[:, schema.role_index(r)] for r in ("high", "low", "close")),
-                when, spread_lookback)
+                ts,
+                *(x[:, schema.role_index(r)] for r in ("high", "low", "close")),
+                when,
+                spread_lookback,
+            )
         last = np.searchsorted(ts, when, side="right") - 1
         seen = last >= 0
         if roles:
@@ -273,26 +315,43 @@ def evaluation_inputs(
                 for k, role in enumerate(("bid_size", "ask_size")):
                     size = x[:, schema.role_index(role)]
                     arrival[2 + k, :, j] = _window_prices(
-                        ts, size, np.isfinite(size).astype(np.float64),
-                        when + delay_seconds - depth_seconds, depth_seconds)
+                        ts,
+                        size,
+                        np.isfinite(size).astype(np.float64),
+                        when + delay_seconds - depth_seconds,
+                        depth_seconds,
+                    )
     realized = ForwardReturns(returns, when, assets, hs)
     columns = {role: market[k] for k, role in enumerate(roles)}
     columns["window_best_buy"], columns["window_best_sell"] = best
     if quoted:
         columns["exec_bid_price"], columns["exec_ask_price"] = arrival[0], arrival[1]
     if sized:
-        columns["book_bid_price"], columns["book_ask_price"] = arrival[0][..., None], arrival[1][..., None]
-        columns["book_bid_size"], columns["book_ask_size"] = arrival[2][..., None], arrival[3][..., None]
+        columns["book_bid_price"], columns["book_ask_price"] = (
+            arrival[0][..., None],
+            arrival[1][..., None],
+        )
+        columns["book_bid_size"], columns["book_ask_size"] = (
+            arrival[2][..., None],
+            arrival[3][..., None],
+        )
     if spread_lookback is not None:
         columns["half_spread"] = estimated
     if adv_lookback is not None:
         columns["adv"] = adv
     if vol_lookback is not None:
-        columns["idio_vol"], columns["market_vol"] = volatilities(daily, when, vol_lookback)
-        columns["time_trend"] = np.broadcast_to(months_since_1926(when)[:, None],
-                                                (len(when), len(assets))).copy()
-    data = MarketData(columns, when, assets,
-                      frozenset({"half_spread"}) if spread_lookback is not None else frozenset())
+        columns["idio_vol"], columns["market_vol"] = volatilities(
+            daily, when, vol_lookback
+        )
+        columns["time_trend"] = np.broadcast_to(
+            months_since_1926(when)[:, None], (len(when), len(assets))
+        ).copy()
+    data = MarketData(
+        columns,
+        when,
+        assets,
+        frozenset({"half_spread"}) if spread_lookback is not None else frozenset(),
+    )
     return realized, data
 
 
@@ -315,8 +374,9 @@ def to_grid(
         flat = flat[:, None]
     decision_of = {key: i for i, key in enumerate(np.asarray(decision_axis).tolist())}
     asset_of = {key: i for i, key in enumerate(np.asarray(asset_axis).tolist())}
-    rows = np.array([decision_of.get(key, -1)
-                     for key in np.asarray(decisions).tolist()])
+    rows = np.array(
+        [decision_of.get(key, -1) for key in np.asarray(decisions).tolist()]
+    )
     cols = np.array([asset_of.get(key, -1) for key in np.asarray(assets).tolist()])
     keep = (rows >= 0) & (cols >= 0)
     grid = np.full((len(decision_of), len(asset_of), flat.shape[1]), np.nan)

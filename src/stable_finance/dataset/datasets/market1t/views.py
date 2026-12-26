@@ -54,8 +54,6 @@ set of rows, and :func:`to_grid` scatters flat rows onto the
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import fcntl
 import hashlib
 import json
@@ -65,6 +63,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -81,6 +80,7 @@ from stable_finance.dataset.datasets.market1t.spec import (
     Timeline,
     as_timeline,
 )
+from stable_finance.dataset.market import MarketData
 from stable_finance.dataset.objective import Objective
 from stable_finance.dataset.outcomes import ANCHOR_TARGET_TYPES, anchor_indices
 from stable_finance.dataset.schema import (
@@ -92,13 +92,13 @@ from stable_finance.dataset.schema import (
     mid_series,
 )
 from stable_finance.evaluation.inputs import to_grid
-from stable_finance.dataset.market import MarketData
 
 if TYPE_CHECKING:
     from stable_finance.dataset.datasets.market1t.tables import AnchorTargetStats
 
 
 # ── sessions ─────────────────────────────────────────────────────────────────
+
 
 @dataclass(frozen=True)
 class CacheInfo:
@@ -192,7 +192,9 @@ class SessionPreprocessor:
         schema = default_schema(schema)
         unknown = set(zero_features) - set(schema.columns)
         if unknown:
-            raise ValueError(f"zero_features contains unknown columns: {sorted(unknown)}")
+            raise ValueError(
+                f"zero_features contains unknown columns: {sorted(unknown)}"
+            )
         self.schema = schema
         self.timeline = as_timeline(timeline)
         self.bar_seconds = self.timeline.bar_seconds
@@ -228,16 +230,20 @@ class SessionPreprocessor:
             self._cache_hits += 1
             self._cache.move_to_end(key)
             timestamps, stored = cached
-            return MarketSession(ticker, date, timestamps, stored.astype(np.float64),
-                                 self.schema, self.bar_seconds)
+            return MarketSession(
+                ticker,
+                date,
+                timestamps,
+                stored.astype(np.float64),
+                self.schema,
+                self.bar_seconds,
+            )
 
         if self.cache_bytes > 0 and ticker and date:
             self._cache_misses += 1
 
         start, end = (
-            self.bounds(date)
-            if self.bounds is not None
-            else self.timeline.bounds(date)
+            self.bounds(date) if self.bounds is not None else self.timeline.bounds(date)
         )
         use_cache = self.cache_bytes > 0 and ticker and date
         result = sparse_to_dense_grid(
@@ -262,8 +268,9 @@ class SessionPreprocessor:
                 _, (old_timestamps, old_features) = self._cache.popitem(last=False)
                 self._cached_bytes -= old_timestamps.nbytes + old_features.nbytes
             features = features.astype(np.float64)
-        return MarketSession(ticker, date, timestamps, features, self.schema,
-                             self.bar_seconds)
+        return MarketSession(
+            ticker, date, timestamps, features, self.schema, self.bar_seconds
+        )
 
     def _from_dense(self, sample: Mapping, ticker: str, date: str) -> MarketSession:
         """Adopt an already-gridded record instead of rebuilding the grid.
@@ -310,8 +317,9 @@ class SessionPreprocessor:
         features = features.astype(np.float64)
         if self.zero_indices:
             features[:, self.zero_indices] = 0.0
-        return MarketSession(ticker, date, timestamps, features, self.schema,
-                             self.bar_seconds)
+        return MarketSession(
+            ticker, date, timestamps, features, self.schema, self.bar_seconds
+        )
 
 
 # ── views ────────────────────────────────────────────────────────────────────
@@ -404,7 +412,9 @@ def aggregate(
                     np.multiply(values, volume, dtype=np.float64), axis=-1
                 )
                 with np.errstate(invalid="ignore", divide="ignore"):
-                    destination[..., index] = np.where(total > 0, numerator / total, np.nan)
+                    destination[..., index] = np.where(
+                        total > 0, numerator / total, np.nan
+                    )
 
     if full_count:
         full = source[: full_count * scale_factor].reshape(
@@ -412,7 +422,7 @@ def aggregate(
         )
         reduce(full, output[:full_count])
     if remainder:
-        partial = source[full_count * scale_factor:]
+        partial = source[full_count * scale_factor :]
         reduce(partial, output[full_count])
     return output
 
@@ -433,7 +443,7 @@ def resample_session(session: MarketSession, bar_seconds: int) -> MarketSession:
     features = aggregate(session.features, factor, schema=session.schema)
     if features is None:
         raise ValueError("session is too short to produce two output bars")
-    timestamps = session.timestamps[::factor][:len(features)]
+    timestamps = session.timestamps[::factor][: len(features)]
     return MarketSession(
         ticker=session.ticker,
         date=session.date,
@@ -467,7 +477,9 @@ def prior_vwap(
     count_index = trade_count_index(schema)
     if count_index is not None:
         valid &= history[:, count_index] > 0
-    return float(history[np.flatnonzero(valid)[-1], vwap_index]) if valid.any() else None
+    return (
+        float(history[np.flatnonzero(valid)[-1], vwap_index]) if valid.any() else None
+    )
 
 
 def trade_count_index(schema: FeatureSchema) -> int | None:
@@ -524,6 +536,7 @@ def normalize(
 
 
 # ── view configuration ───────────────────────────────────────────────────────
+
 
 @dataclass(frozen=True)
 class ViewMetadata:
@@ -613,6 +626,7 @@ def prepare_view(
 
 # ── panels ───────────────────────────────────────────────────────────────────
 
+
 @dataclass(frozen=True)
 class PanelObservation:
     """One model-neutral view and its aligned target metadata."""
@@ -644,8 +658,11 @@ def choose_cell_aggregation(
     choices=range(6, 12),
 ) -> int | None:
     """Choose a reproducible feasible resolution for a decision cell."""
-    feasible = [int(value) for value in choices
-                if int(value) * sequence_length <= latest_index + 1]
+    feasible = [
+        int(value)
+        for value in choices
+        if int(value) * sequence_length <= latest_index + 1
+    ]
     if not feasible:
         return None
     seed = zlib.crc32(f"{date}@{int(anchor)}".encode())
@@ -704,7 +721,8 @@ def build_session_panel(
     if timeline.bar_seconds != session.bar_seconds:
         raise ValueError(
             f"the timeline is at {timeline.bar_seconds}s bars, the session at "
-            f"{session.bar_seconds}s")
+            f"{session.bar_seconds}s"
+        )
     # The labels are the objective's to compute; the panel only joins them to
     # the views.
     if objective is None:
@@ -716,13 +734,15 @@ def build_session_panel(
         raise ValueError(
             f"the target table was built over a {table_window}s window, the labels "
             f"over {objective.window_seconds}s: standardizing one against "
-            "the other mixes two different targets")
+            "the other mixes two different targets"
+        )
     bar = session.bar_seconds
     target_types = tuple(target_types)
     horizons = tuple(int(value) for value in horizons)
     groups = (
         build_norm_groups(session.schema)
-        if normalization_groups is None else normalization_groups
+        if normalization_groups is None
+        else normalization_groups
     )
     choices = view_spec.aggregation_seconds or range(6, 12)
     fixed = choices[0] if choices[0] == choices[1] else None
@@ -732,7 +752,8 @@ def build_session_panel(
     # backend that reorders its columns must move these indices with it.
     quote_columns = (
         [session.schema.role_index("bid_price"), session.schema.role_index("ask_price")]
-        if session.schema.has("bid_price", "ask_price") else None
+        if session.schema.has("bid_price", "ask_price")
+        else None
     )
     offset = int(session.timestamps[0]) - timeline.origin(session.date)
     output = []
@@ -744,10 +765,15 @@ def build_session_panel(
         if row < 0 or row >= len(features):
             continue
         aggregation = (
-            fixed if fixed is not None and fixed * view_spec.sequence_length <= anchor + 1
-            else None if fixed is not None
+            fixed
+            if fixed is not None and fixed * view_spec.sequence_length <= anchor + 1
+            else None
+            if fixed is not None
             else choose_cell_aggregation(
-                session.date, anchor, anchor, view_spec.sequence_length,
+                session.date,
+                anchor,
+                anchor,
+                view_spec.sequence_length,
                 choices=choices,
             )
         )
@@ -757,36 +783,52 @@ def build_session_panel(
         start = row + 1 - window
         if start < 0:
             continue
-        view = aggregate(features[start:start + window], aggregation,
-                         schema=session.schema)
+        view = aggregate(
+            features[start : start + window], aggregation, schema=session.schema
+        )
         if view is None or len(view) != view_spec.sequence_length:
             continue
-        raw = objective.raw(features, [row], schema=session.schema, timeline=timeline)[0]
+        raw = objective.raw(features, [row], schema=session.schema, timeline=timeline)[
+            0
+        ]
         bundle = stats.transform(
-            raw, session.date, anchor, target_types, horizons,
+            raw,
+            session.date,
+            anchor,
+            target_types,
+            horizons,
         )
         target = bundle.select(target_transform)
         if not np.isfinite(target).any():
             continue
-        ffill_vwap(view, prior_vwap(features, start, schema=session.schema),
-                   schema=session.schema)
+        ffill_vwap(
+            view,
+            prior_vwap(features, start, schema=session.schema),
+            schema=session.schema,
+        )
         view, metadata = prepare_view(
-            view, groups,
+            view,
+            groups,
             start_seconds=offset + start * bar,
             aggregation_seconds=aggregation,
         )
         np.nan_to_num(view, copy=False, nan=0.0)
-        output.append(PanelObservation(
-            date=session.date,
-            ticker=session.ticker,
-            anchor=anchor,
-            view=view.astype(np.float32),
-            metadata=metadata,
-            target=target.ravel().astype(np.float32),
-            raw_target=raw.ravel().astype(np.float32),
-            quote=(features[row, quote_columns].astype(np.float64)
-                   if quote_columns is not None else None),
-        ))
+        output.append(
+            PanelObservation(
+                date=session.date,
+                ticker=session.ticker,
+                anchor=anchor,
+                view=view.astype(np.float32),
+                metadata=metadata,
+                target=target.ravel().astype(np.float32),
+                raw_target=raw.ravel().astype(np.float32),
+                quote=(
+                    features[row, quote_columns].astype(np.float64)
+                    if quote_columns is not None
+                    else None
+                ),
+            )
+        )
     return output
 
 
@@ -831,6 +873,7 @@ def iter_month_panel(
         open_shard,
         shard_list,
     )
+
     if batch_size < 1 or num_shards < 1 or not 0 <= shard_index < num_shards:
         raise ValueError("invalid batch or shard configuration")
     shards = shard_list(month_dir)[shard_index::num_shards]
@@ -841,7 +884,11 @@ def iter_month_panel(
             reader = open_shard(month_dir, shard, scratch)
             for index in range(shard["samples"]):
                 rows = build_sample_panel(
-                    reader.get_item(index), schedule, anchors, stats, **kwargs,
+                    reader.get_item(index),
+                    schedule,
+                    anchors,
+                    stats,
+                    **kwargs,
                 )
                 for row in rows:
                     views.append(row.view)
@@ -921,9 +968,8 @@ class PanelCache:
             return False
         try:
             metadata = json.loads((directory / "meta.json").read_text())
-            return (
-                metadata["key"]["hash"] == key["hash"]
-                and self._raw_is_complete(directory, metadata)
+            return metadata["key"]["hash"] == key["hash"] and self._raw_is_complete(
+                directory, metadata
             )
         except (OSError, ValueError, KeyError):
             return False
@@ -935,14 +981,20 @@ class PanelCache:
             raise RuntimeError("panel cache key mismatch")
         shape = tuple(metadata["views_shape"])
         views = np.memmap(
-            directory / "views.raw", dtype=np.dtype(metadata["views_dtype"]),
-            mode="r", shape=shape,
+            directory / "views.raw",
+            dtype=np.dtype(metadata["views_dtype"]),
+            mode="r",
+            shape=shape,
         )
         names = {
-            "targets": "targets.npy", "raw_targets": "raw_targets.npy",
-            "dates": "dates.npy", "anchors": "anchors.npy",
-            "tickers": "tickers.npy", "starts": "starts.npy",
-            "ends": "ends.npy", "aggregations": "aggregations.npy",
+            "targets": "targets.npy",
+            "raw_targets": "raw_targets.npy",
+            "dates": "dates.npy",
+            "anchors": "anchors.npy",
+            "tickers": "tickers.npy",
+            "starts": "starts.npy",
+            "ends": "ends.npy",
+            "aggregations": "aggregations.npy",
             "normalization_means": "normalization_means.npy",
             "normalization_scales": "normalization_scales.npy",
             "quotes": "quotes.npy",
@@ -956,8 +1008,9 @@ class PanelCache:
         arrays.setdefault("quotes", None)
         if not self._raw_is_complete(directory, metadata):
             raise RuntimeError(f"panel cache at {directory} is truncated")
-        if any(len(value) != len(views) for value in arrays.values()
-               if value is not None):
+        if any(
+            len(value) != len(views) for value in arrays.values() if value is not None
+        ):
             raise RuntimeError(f"panel cache at {directory} has ragged columns")
         return CachedPanel(views=views, metadata=metadata, **arrays)
 
@@ -968,22 +1021,24 @@ class PanelCache:
             sl = slice(start, stop)
             observations = []
             for index in range(start, stop):
-                observations.append(PanelObservation(
-                    date=str(panel.dates[index]),
-                    ticker=str(panel.tickers[index]),
-                    anchor=int(panel.anchors[index]),
-                    view=np.asarray(panel.views[index], dtype=np.float32),
-                    metadata=ViewMetadata(
-                        start_seconds=float(panel.starts[index]),
-                        end_seconds=float(panel.ends[index]),
-                        aggregation_seconds=float(panel.aggregations[index]),
-                        normalization_means=panel.normalization_means[index],
-                        normalization_scales=panel.normalization_scales[index],
-                    ),
-                    target=panel.targets[index],
-                    raw_target=panel.raw_targets[index],
-                    quote=None if panel.quotes is None else panel.quotes[index],
-                ))
+                observations.append(
+                    PanelObservation(
+                        date=str(panel.dates[index]),
+                        ticker=str(panel.tickers[index]),
+                        anchor=int(panel.anchors[index]),
+                        view=np.asarray(panel.views[index], dtype=np.float32),
+                        metadata=ViewMetadata(
+                            start_seconds=float(panel.starts[index]),
+                            end_seconds=float(panel.ends[index]),
+                            aggregation_seconds=float(panel.aggregations[index]),
+                            normalization_means=panel.normalization_means[index],
+                            normalization_scales=panel.normalization_scales[index],
+                        ),
+                        target=panel.targets[index],
+                        raw_target=panel.raw_targets[index],
+                        quote=None if panel.quotes is None else panel.quotes[index],
+                    )
+                )
             yield np.asarray(panel.views[sl], dtype=np.float32), observations
 
     def build(self, month: str, key: dict, batches, *, overwrite=False) -> Path:
@@ -1003,11 +1058,22 @@ class PanelCache:
             if partial.exists():
                 shutil.rmtree(partial)
             partial.mkdir(parents=True)
-            columns = {name: [] for name in (
-                "targets", "raw_targets", "dates", "anchors", "tickers",
-                "starts", "ends", "aggregations", "normalization_means",
-                "normalization_scales", "quotes",
-            )}
+            columns = {
+                name: []
+                for name in (
+                    "targets",
+                    "raw_targets",
+                    "dates",
+                    "anchors",
+                    "tickers",
+                    "starts",
+                    "ends",
+                    "aggregations",
+                    "normalization_means",
+                    "normalization_scales",
+                    "quotes",
+                )
+            }
             n_rows, view_shape = 0, None
             with open(partial / "views.raw", "wb", buffering=1 << 22) as output:
                 for views, observations in batches:
@@ -1018,9 +1084,9 @@ class PanelCache:
                         view_shape = views.shape[1:]
                     elif views.shape[1:] != view_shape:
                         raise ValueError("view shape changed during cache build")
-                    output.write(np.ascontiguousarray(
-                        views, dtype=self.view_dtype
-                    ).tobytes())
+                    output.write(
+                        np.ascontiguousarray(views, dtype=self.view_dtype).tobytes()
+                    )
                     for row in observations:
                         columns["targets"].append(row.target)
                         columns["raw_targets"].append(row.raw_target)
@@ -1030,8 +1096,12 @@ class PanelCache:
                         columns["starts"].append(row.metadata.start_seconds)
                         columns["ends"].append(row.metadata.end_seconds)
                         columns["aggregations"].append(row.metadata.aggregation_seconds)
-                        columns["normalization_means"].append(row.metadata.normalization_means)
-                        columns["normalization_scales"].append(row.metadata.normalization_scales)
+                        columns["normalization_means"].append(
+                            row.metadata.normalization_means
+                        )
+                        columns["normalization_scales"].append(
+                            row.metadata.normalization_scales
+                        )
                         # None is a dataset with no bid/ask columns at all,
                         # which is NOT a NaN quote: NaN means a name that was
                         # not quoting, and storing a missing column that way
@@ -1040,8 +1110,10 @@ class PanelCache:
                         # from one schema, so the rows agree; the column is
                         # written only when they have quotes.
                         columns["quotes"].append(
-                            None if row.quote is None
-                            else np.asarray(row.quote, dtype=np.float64))
+                            None
+                            if row.quote is None
+                            else np.asarray(row.quote, dtype=np.float64)
+                        )
                     n_rows += len(views)
             if not n_rows:
                 raise RuntimeError("cannot cache an empty panel")
@@ -1054,7 +1126,9 @@ class PanelCache:
             for name, values in columns.items():
                 np.save(partial / f"{name}.npy", np.asarray(values))
             metadata = {
-                "month": month, "key": key, "n_rows": n_rows,
+                "month": month,
+                "key": key,
+                "n_rows": n_rows,
                 "views_shape": [n_rows, *view_shape],
                 "views_dtype": self.view_dtype.name,
                 "quotes": has_quotes,
@@ -1071,6 +1145,7 @@ class PanelCache:
 
 
 # ── cells ────────────────────────────────────────────────────────────────────
+
 
 @dataclass(frozen=True)
 class CellGeometry:
@@ -1122,13 +1197,15 @@ class CellGeometry:
 
 @dataclass(frozen=True)
 class CellDraw:
-    anchor_tod: int        # seconds past the standard open; on the lattice
-    aggregation: int       # seconds per token
-    window: int            # rows = aggregation * sequence_length
-    start_row: int         # first row of the window in the day's grid
+    anchor_tod: int  # seconds past the standard open; on the lattice
+    aggregation: int  # seconds per token
+    window: int  # rows = aggregation * sequence_length
+    start_row: int  # first row of the window in the day's grid
 
 
-def anchor_band(geometry: CellGeometry, session_rows: int, open_tod: int) -> tuple[int, int, int, int]:
+def anchor_band(
+    geometry: CellGeometry, session_rows: int, open_tod: int
+) -> tuple[int, int, int, int]:
     """``(first, last, a_lo, a_hi)``: the lattice band and resolution band.
 
     The first anchor is the first lattice point that admits a full view at
@@ -1139,13 +1216,16 @@ def anchor_band(geometry: CellGeometry, session_rows: int, open_tod: int) -> tup
     a_lo, a_hi = geometry.resolution_band(session_rows)
     grid = geometry.anchor_step
     first = -(-(a_lo * geometry.sequence_length - 1) // grid) * grid
-    last = min(open_tod + session_rows - 1,
-               geometry.session_seconds - 1 - geometry.slack_seconds)
+    last = min(
+        open_tod + session_rows - 1,
+        geometry.session_seconds - 1 - geometry.slack_seconds,
+    )
     return first, last, a_lo, a_hi
 
 
-def draw_cell(rng: np.random.RandomState, geometry: CellGeometry,
-              session_rows: int, open_tod: int) -> CellDraw | None:
+def draw_cell(
+    rng: np.random.RandomState, geometry: CellGeometry, session_rows: int, open_tod: int
+) -> CellDraw | None:
     """Anchor first, resolution second -- the panel's draw.
 
     Drawing the window first and then an anchor it fits before piles cells
@@ -1161,8 +1241,11 @@ def draw_cell(rng: np.random.RandomState, geometry: CellGeometry,
         return None
     anchor = first + grid * int(rng.randint(0, (last - first) // grid + 1))
     L = geometry.sequence_length
-    feasible = [g for g in range(a_lo, a_hi + 1)
-                if g * L <= anchor + 1 and anchor - open_tod - g * L + 1 >= 0]
+    feasible = [
+        g
+        for g in range(a_lo, a_hi + 1)
+        if g * L <= anchor + 1 and anchor - open_tod - g * L + 1 >= 0
+    ]
     if not feasible:
         return None
     agg = feasible[int(rng.randint(0, len(feasible)))]
@@ -1179,8 +1262,13 @@ except ModuleNotFoundError:  # pragma: no cover - stable-finance has no torch de
     _torch = None
 
 
-def aggregate_cell(x: np.ndarray, factor: int, *, schema: FeatureSchema | None = None,
-                   use_torch: bool | None = None) -> np.ndarray:
+def aggregate_cell(
+    x: np.ndarray,
+    factor: int,
+    *,
+    schema: FeatureSchema | None = None,
+    use_torch: bool | None = None,
+) -> np.ndarray:
     """``transforms.aggregate`` over a leading stock axis: ``(K, C, W) -> (K, C, W // factor)``.
 
     Channel-major, the daystore's layout. ``W`` must be a multiple of
@@ -1219,7 +1307,7 @@ def aggregate_cell(x: np.ndarray, factor: int, *, schema: FeatureSchema | None =
     weight_index = volume_index(schema)
     for index, column in enumerate(schema.columns):
         rule = rules[column]
-        values = part[:, index]                                  # (K, T, factor)
+        values = part[:, index]  # (K, T, factor)
         if rule == "last":
             out[:, index] = values[..., -1]
         elif rule == "first":
@@ -1238,13 +1326,17 @@ def aggregate_cell(x: np.ndarray, factor: int, *, schema: FeatureSchema | None =
                 continue
             volume = part[:, weight_index]
             total = volume.sum(axis=-1, dtype=np.float64)
-            numerator = np.nansum(np.multiply(values, volume, dtype=np.float64), axis=-1)
+            numerator = np.nansum(
+                np.multiply(values, volume, dtype=np.float64), axis=-1
+            )
             with np.errstate(invalid="ignore", divide="ignore"):
                 out[:, index] = np.where(total > 0, numerator / total, np.nan)
     return out
 
 
-def _aggregate_cell_torch(x: np.ndarray, factor: int, schema: FeatureSchema) -> np.ndarray:
+def _aggregate_cell_torch(
+    x: np.ndarray, factor: int, schema: FeatureSchema
+) -> np.ndarray:
     K, C, W = x.shape
     T = W // factor
     part = _torch.from_numpy(x).reshape(K, C, T, factor)
@@ -1278,8 +1370,14 @@ def _aggregate_cell_torch(x: np.ndarray, factor: int, schema: FeatureSchema) -> 
     return out.numpy()
 
 
-def prior_vwaps(grid: np.ndarray, idx: np.ndarray, start_row: int, *,
-                schema: FeatureSchema | None = None, lookback: int = 3600) -> np.ndarray:
+def prior_vwaps(
+    grid: np.ndarray,
+    idx: np.ndarray,
+    start_row: int,
+    *,
+    schema: FeatureSchema | None = None,
+    lookback: int = 3600,
+) -> np.ndarray:
     """``transforms.prior_vwap`` per stock: the last traded VWAP before the window.
 
     ``grid`` is channel-major ``(N, C, rows)``. Scans a ``lookback`` of rows first (the prior is almost always seconds
@@ -1295,11 +1393,13 @@ def prior_vwaps(grid: np.ndarray, idx: np.ndarray, start_row: int, *,
     if start_row <= 0 or vwap_index is None:
         return out
     if count_index is None:
-        count_index = vwap_index      # finite VWAP is the only evidence of a trade
+        count_index = vwap_index  # finite VWAP is the only evidence of a trade
     # One read for the whole cell (a memmap slice costs ~50 us of overhead
     # regardless of size); the full-prefix scan below is the rare fallback.
     lo = max(0, start_row - lookback)
-    block = np.asarray(grid[idx][:, [count_index, vwap_index], lo:start_row])   # (K, 2, n)
+    block = np.asarray(
+        grid[idx][:, [count_index, vwap_index], lo:start_row]
+    )  # (K, 2, n)
     valid = np.isfinite(block[:, 1])
     if count_index != vwap_index:
         valid &= block[:, 0] > 0
@@ -1310,20 +1410,23 @@ def prior_vwaps(grid: np.ndarray, idx: np.ndarray, start_row: int, *,
         for k in np.flatnonzero(~found):
             counts = np.asarray(grid[idx[k], count_index, :lo])
             vwaps = np.asarray(grid[idx[k], vwap_index, :lo])
-            ok = np.isfinite(vwaps) & ((counts > 0) if count_index != vwap_index else True)
+            ok = np.isfinite(vwaps) & (
+                (counts > 0) if count_index != vwap_index else True
+            )
             if ok.any():
                 out[k] = float(vwaps[np.flatnonzero(ok)[-1]])
     return out
 
 
-def ffill_vwap_cell(views: np.ndarray, prior: np.ndarray, *,
-                    schema: FeatureSchema | None = None) -> None:
+def ffill_vwap_cell(
+    views: np.ndarray, prior: np.ndarray, *, schema: FeatureSchema | None = None
+) -> None:
     """``transforms.ffill_vwap`` along a leading stock axis, in place."""
     schema = default_schema(schema)
     vwap_index = schema.optional_index("vwap")
     if vwap_index is None:
         return
-    values = views[:, vwap_index, :]                       # (K, T) view
+    values = views[:, vwap_index, :]  # (K, T) view
     K, T = values.shape
     seed = np.isnan(values[:, 0]) & np.isfinite(prior)
     values[seed, 0] = prior[seed]
@@ -1344,7 +1447,9 @@ def ffill_vwap_cell(views: np.ndarray, prior: np.ndarray, *,
         values[missing] = mid[missing]
 
 
-def normalize_cell(views: np.ndarray, groups: list[tuple[list[int], bool]]) -> np.ndarray:
+def normalize_cell(
+    views: np.ndarray, groups: list[tuple[list[int], bool]]
+) -> np.ndarray:
     """``transforms.normalize`` per view along a leading stock axis, in place.
 
     Returns ``(K, n_groups, 2)`` of the (mean, scale) each view was divided
@@ -1355,7 +1460,7 @@ def normalize_cell(views: np.ndarray, groups: list[tuple[list[int], bool]]) -> n
     for g, (indices, log_transform) in enumerate(groups):
         if log_transform:
             views[:, indices, :] = np.log1p(views[:, indices, :])
-        values = views[:, indices, :]                      # (K, g, T)
+        values = views[:, indices, :]  # (K, g, T)
         mean = values.mean(axis=(1, 2))
         scale = np.sqrt(values.var(axis=(1, 2)) + EPS)
         views[:, indices, :] = (values - mean[:, None, None]) / scale[:, None, None]
@@ -1363,10 +1468,15 @@ def normalize_cell(views: np.ndarray, groups: list[tuple[list[int], bool]]) -> n
     return stats
 
 
-def build_cell_views(grid: np.ndarray, idx: np.ndarray, draw: CellDraw, *,
-                     groups: list[tuple[list[int], bool]],
-                     schema: FeatureSchema | None = None,
-                     window: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+def build_cell_views(
+    grid: np.ndarray,
+    idx: np.ndarray,
+    draw: CellDraw,
+    *,
+    groups: list[tuple[list[int], bool]],
+    schema: FeatureSchema | None = None,
+    window: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """K normalized views of one cell: ``(K, C, L)`` float64 and ``(K, G, 2)`` stats.
 
     ``grid`` is the day's channel-major ``(N, C, rows)`` array (a memmap is
@@ -1377,7 +1487,9 @@ def build_cell_views(grid: np.ndarray, idx: np.ndarray, draw: CellDraw, *,
     """
     schema = default_schema(schema)
     if window is None:
-        window = np.asarray(grid[np.asarray(idx), :, draw.start_row:draw.start_row + draw.window])
+        window = np.asarray(
+            grid[np.asarray(idx), :, draw.start_row : draw.start_row + draw.window]
+        )
     views = aggregate_cell(window, draw.aggregation, schema=schema)
     prior = prior_vwaps(grid, np.asarray(idx), draw.start_row, schema=schema)
     ffill_vwap_cell(views, prior, schema=schema)
@@ -1389,8 +1501,10 @@ def build_cell_views(grid: np.ndarray, idx: np.ndarray, draw: CellDraw, *,
 
 # ── panel market data ────────────────────────────────────────────────────────
 
-def _row_keys(dates: ArrayLike, anchors: ArrayLike,
-              tickers: ArrayLike) -> NDArray[np.str_]:
+
+def _row_keys(
+    dates: ArrayLike, anchors: ArrayLike, tickers: ArrayLike
+) -> NDArray[np.str_]:
     """The join key, as one string per row.
 
     A structured dtype or a tuple list would both work; a single string column
@@ -1400,11 +1514,16 @@ def _row_keys(dates: ArrayLike, anchors: ArrayLike,
     date = np.asarray(dates).astype("U10")
     anchor = np.char.mod("%d", np.asarray(anchors).astype(np.int64))
     ticker = np.asarray(tickers).astype("U8")
-    return np.char.add(np.char.add(date, np.char.add("|", anchor)),
-                       np.char.add("|", ticker))
+    return np.char.add(
+        np.char.add(date, np.char.add("|", anchor)), np.char.add("|", ticker)
+    )
+
 
 def find_cached_month(
-    root: str | Path, month: str, *, anchors_per_day: int,
+    root: str | Path,
+    month: str,
+    *,
+    anchors_per_day: int,
     stats_tag: str | None = None,
 ) -> Path:
     """Locate a ready cache directory for ``month`` at this anchor schedule.
@@ -1433,13 +1552,16 @@ def find_cached_month(
             continue
         # A panel from a dataset without quotes says so in its meta.json; one
         # that should have them and does not is a damaged cache, skipped.
-        quotes_absent = json.loads((directory / "meta.json").read_text()).get("quotes") is False
+        quotes_absent = (
+            json.loads((directory / "meta.json").read_text()).get("quotes") is False
+        )
         if quotes_absent or (directory / "quotes.npy").is_file():
             return directory
     raise FileNotFoundError(
         f"no ready panel cache for {month} at {anchors_per_day} anchors/day"
         + (f" with stats {stats_tag!r}" if stats_tag else "")
     )
+
 
 @dataclass(frozen=True)
 class MarketPanel:
@@ -1460,25 +1582,42 @@ class MarketPanel:
 
     @classmethod
     def from_cache(
-        cls, root: str | Path, month: str, *, anchors_per_day: int,
+        cls,
+        root: str | Path,
+        month: str,
+        *,
+        anchors_per_day: int,
         stats_tag: str | None = None,
-    ) -> "MarketPanel":
+    ) -> MarketPanel:
         """Read a month's market columns, skipping the cached views entirely."""
         directory = find_cached_month(
             root, month, anchors_per_day=anchors_per_day, stats_tag=stats_tag
         )
-        load = lambda name: np.load(directory / name, allow_pickle=False)  # noqa: E731
-        quotes = (load("quotes.npy").astype(np.float64)
-                  if (directory / "quotes.npy").is_file() else None)
+        load = lambda name: np.load(directory / name, allow_pickle=False)
+        quotes = (
+            load("quotes.npy").astype(np.float64)
+            if (directory / "quotes.npy").is_file()
+            else None
+        )
         raw = load("raw_targets.npy").astype(np.float64)
-        dates, anchors, tickers = load("dates.npy"), load("anchors.npy"), load("tickers.npy")
+        dates, anchors, tickers = (
+            load("dates.npy"),
+            load("anchors.npy"),
+            load("tickers.npy"),
+        )
         lengths = {len(raw), len(dates), len(anchors), len(tickers)}
         if quotes is not None:
             lengths.add(len(quotes))
         if len(lengths) != 1:
             raise RuntimeError(f"panel cache at {directory} has ragged columns")
-        return cls(dates=dates, anchors=anchors.astype(np.int64), tickers=tickers,
-                   quotes=quotes, raw_targets=raw, month=month)
+        return cls(
+            dates=dates,
+            anchors=anchors.astype(np.int64),
+            tickers=tickers,
+            quotes=quotes,
+            raw_targets=raw,
+            month=month,
+        )
 
     @property
     def has_quotes(self) -> bool:
@@ -1487,7 +1626,8 @@ class MarketPanel:
     def _quotes(self) -> NDArray[np.float64]:
         if self.quotes is None:
             raise MissingRolesError(
-                f"the {self.month} panel's dataset has no bid_price or ask_price")
+                f"the {self.month} panel's dataset has no bid_price or ask_price"
+            )
         return self.quotes
 
     @property
@@ -1511,8 +1651,9 @@ class MarketPanel:
         with np.errstate(invalid="ignore", divide="ignore"):
             return np.where(broken, np.nan, (ask - bid) / 2 / ((bid + ask) / 2))
 
-    def align(self, dates: ArrayLike, anchors: ArrayLike,
-              tickers: ArrayLike) -> NDArray[np.int64]:
+    def align(
+        self, dates: ArrayLike, anchors: ArrayLike, tickers: ArrayLike
+    ) -> NDArray[np.int64]:
         """Row indices of this panel matching the supplied rows; -1 for misses.
 
         The caller is expected to CHECK THE MISS RATE rather than trust it. A
@@ -1525,8 +1666,9 @@ class MarketPanel:
             raise RuntimeError(f"{self.month} panel has duplicate row keys")
         lookup = {key: index for index, key in enumerate(keys.tolist())}
         wanted = _row_keys(dates, anchors, tickers)
-        return np.array([lookup.get(key, -1) for key in wanted.tolist()],
-                        dtype=np.int64)
+        return np.array(
+            [lookup.get(key, -1) for key in wanted.tolist()], dtype=np.int64
+        )
 
     def take(self, index: ArrayLike) -> dict[str, NDArray[np.float64]]:
         """Quotes, half-spread and raw targets for aligned rows; NaN on a miss.
@@ -1537,15 +1679,22 @@ class MarketPanel:
         idx = np.asarray(index, dtype=np.int64)
         hit = idx >= 0
         safe = np.where(hit, idx, 0)
-        blank = lambda a: np.where(hit[:, None], a[safe], np.nan)  # noqa: E731
+        blank = lambda a: np.where(hit[:, None], a[safe], np.nan)
         out = {"raw_targets": blank(self.raw_targets), "matched": hit}
         if self.has_quotes:
             out["quote"] = blank(self.quotes)
             out["half_spread"] = np.where(hit, self.half_spread()[safe], np.nan)
         return out
 
-    def market(self, index: ArrayLike, decisions: ArrayLike, assets: ArrayLike, *,
-               decision_axis: ArrayLike, asset_axis: ArrayLike) -> MarketData:
+    def market(
+        self,
+        index: ArrayLike,
+        decisions: ArrayLike,
+        assets: ArrayLike,
+        *,
+        decision_axis: ArrayLike,
+        asset_axis: ArrayLike,
+    ) -> MarketData:
         """The aligned rows as :class:`MarketData` on a ``(decision, asset)`` grid.
 
         ``index`` is :meth:`align`'s output for rows labelled by ``decisions``
@@ -1556,7 +1705,15 @@ class MarketPanel:
         if not self.has_quotes:
             return MarketData.empty(decision_axis, asset_axis)
         taken = self.take(index)
-        grid = to_grid(taken["quote"], decisions, assets,
-                       decision_axis=decision_axis, asset_axis=asset_axis)
-        return MarketData({"bid_price": grid[:, :, 0], "ask_price": grid[:, :, 1]},
-                          decision_axis, asset_axis)
+        grid = to_grid(
+            taken["quote"],
+            decisions,
+            assets,
+            decision_axis=decision_axis,
+            asset_axis=asset_axis,
+        )
+        return MarketData(
+            {"bid_price": grid[:, :, 0], "ask_price": grid[:, :, 1]},
+            decision_axis,
+            asset_axis,
+        )
