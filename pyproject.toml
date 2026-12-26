@@ -9,8 +9,13 @@ description = "Composable evaluation for financial forecasts and portfolios"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "lz4>=4.3",
     "numpy>=2.0",
+    "pyarrow>=17.0",
     "scikit-learn>=1.9.0",
+    "stable-datasets @ git+https://github.com/sami-bg/stable-datasets-sami.git@split/07-seriespack-sharded-compressed",
+    "torch>=2.4",
+    "zstandard>=0.23.0",
 ]
 
 [project.optional-dependencies]
@@ -23,6 +28,9 @@ mds = [
 ]
 hf = [
     "huggingface-hub>=0.30",
+]
+remote = [
+    "obstore>=0.8",
 ]
 # The stock-day cost table (dataset/datasets/wrds_costs): reading it needs
 # pandas and pyarrow; rebuilding it from WRDS also needs psycopg2.
@@ -62,7 +70,11 @@ sf-wrds-costs-audit = "stable_finance.dataset.datasets.wrds_costs.audit:main"  #
 [dependency-groups]
 dev = [
     "pytest>=9.0",
+    "ruff>=0.15.0",
 ]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/stable_finance"]
